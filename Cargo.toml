@@ -1,0 +1,15 @@
+[package]
+name = "portal-remote"
+version = "0.1.0"
+edition = "2024"
+license = "BUSL-1.1"
+repository = "https://github.com/goldenwitch/portal-remote"
+publish = false
+
+# Reading a screen and pressing a key are calls into the system, some of which need unsafe code:
+# where they do, a module says so for itself.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
