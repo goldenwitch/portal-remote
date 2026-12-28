@@ -1,11 +1,12 @@
 # Portal Remote
 
-Use another computer as if you were sitting at it: see its screen, and use your own keyboard and mouse
-on it. The two computers connect through [Portal](https://github.com/goldenwitch/portal), so the one
-you reach needs no public address.
+See another computer's screen, and use it from the device in front of you. The two computers connect
+through [Portal](https://github.com/goldenwitch/portal), so the one you reach needs no public address.
 
 Portal Remote is a library, for applications that show one computer on another.
 [Portal Rescue](https://github.com/goldenwitch/portal-rescue) is one.
+
+[The journeys](design/README.md) say what people do with it, and how to tell that it worked.
 
 ## Develop it
 

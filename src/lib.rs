@@ -1,2 +1,3 @@
 // SPDX-License-Identifier: BUSL-1.1
-//! Use another computer as if you were sitting at it.
+//! See another computer's screen, and use it from the device in front of you. `design/README.md` says
+//! what people do with it.
