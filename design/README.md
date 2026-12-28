@@ -36,29 +36,29 @@ stop me.
 ## Bring a computer back
 
 A computer won't start, or won't behave. It's running Portal Rescue, not a system of its own, and after
-starting it there I work from my own computer. I may be on a display larger than mine, or one that isn't
-drawn right. Some computers have several displays, and some have none.
+starting it there I work from my own computer. Its display may be larger than mine, or its picture may
+reach me skewed or in the wrong colors. Some computers have several displays, and some have none.
 
 *It worked when*
 
-- I saw the displays that worked, more than one at a time where I wanted that.
-- I typed, clicked, dragged and scrolled on them, and what I clicked was what I pointed at. The keys I
-  needed reached that computer, including ones mine would otherwise take, and I could go back to using
-  mine.
-- Text I could have read sitting there, I could read from here, enlarged if I needed to. A display that
-  had settled looked as it does there.
-- Where a display was drawn wrong, I could put it right.
-- Where there was no display, or it couldn't be shown, I was told which.
+- I could see each working display, and more than one at the same time if I wanted.
+- I could type, click, drag and scroll on them, and a click landed where I pointed.
+- I could send that computer the key combinations my own computer normally keeps for itself, and could go
+  back to using my own computer.
+- I could enlarge the picture to read small text. Once the display stopped changing, my picture of it was
+  exact.
+- If the picture was skewed or its colors were wrong, I could correct it from my computer.
+- If I couldn't see a display, I was told why: the computer has none, or it has one that can't be shown.
 
 ## Keep going on a poor connection
 
 I'm on a train, or the Wi-Fi is poor, or I unplug the cable and walk to another room. I'm in the middle of
-typing. Or the other computer restarts, and is to come back.
+typing. Or the other computer restarts, and I'm waiting for it.
 
 *It worked when*
 
-- When the connection was back, or the computer had come back to where I was using it, I carried on
-  without anyone going to it.
+- After the connection returned, or the computer restarted into the system I was using, I could carry on
+  without anyone going to that computer.
 - I could tell when the picture I was looking at was out of date.
 - I could tell whether what I typed had arrived.
 - A key or button I was holding as the connection dropped didn't stay pressed on the other computer.
