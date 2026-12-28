@@ -16,7 +16,9 @@ both, or the one I need.
 *It worked when*
 
 - I finished what I was doing without going back to my desk.
-- My keyboard typed what it types on my own computer, shortcuts included.
+- I saw both displays at once, or the one I chose.
+- What I typed came out as it does on the computer in front of me, and the shortcuts my work needs took
+  effect on the one at my desk.
 - I could go back to using the computer in front of me when I wanted to.
 
 ## Help someone with their computer
@@ -28,6 +30,7 @@ stop me.
 *It worked when*
 
 - I could point at things and use them, and they could too.
+- They saw what I was doing as I did it.
 - After they stopped me, I could no longer see or use their computer.
 
 ## Bring a computer back
@@ -38,21 +41,27 @@ drawn right. Some computers have several displays, and some have none.
 
 *It worked when*
 
-- I did what I needed its displays for from my own computer.
-- I could read the smallest text on them, and what I clicked was what I pointed at.
+- I saw the displays that worked, more than one at a time where I wanted that.
+- I typed, clicked, dragged and scrolled on them, and what I clicked was what I pointed at. The keys I
+  needed reached that computer, including ones mine would otherwise take, and I could go back to using
+  mine.
+- Text I could have read sitting there, I could read from here, enlarged if I needed to. A display that
+  had settled looked as it does there.
+- Where a display was drawn wrong, I could put it right.
 - Where there was no display, or it couldn't be shown, I was told which.
 
 ## Keep going on a poor connection
 
 I'm on a train, or the Wi-Fi is poor, or I unplug the cable and walk to another room. I'm in the middle of
-typing. Or the other computer restarts, and I wait for it.
+typing. Or the other computer restarts, and is to come back.
 
 *It worked when*
 
-- I carried on once the connection or the computer was back, with no one touching the other computer.
+- When the connection was back, or the computer had come back to where I was using it, I carried on
+  without anyone going to it.
 - I could tell when the picture I was looking at was out of date.
 - I could tell whether what I typed had arrived.
-- Nothing on the other computer behaved as if I were still holding a key or a button.
+- A key or button I was holding as the connection dropped didn't stay pressed on the other computer.
 
 ## Do one small thing from my phone
 
@@ -60,7 +69,7 @@ I need to check whether something finished, or press one button, and my phone is
 
 *It worked when*
 
-- I had done it within about a minute of picking up my phone.
+- With my phone set up beforehand, I had done it within about a minute of picking it up.
 - I could read what I needed, and press what I meant to.
 
 ## Put it in my own application
@@ -71,8 +80,12 @@ open. I'd rather not write that part myself.
 
 *It worked when*
 
-- My users connect once, through my application, and the screen goes when my application ends it.
-- The screens sit among my own things, where I put them, and look like the rest.
+- My users didn't connect a second time to see the screen, and it closed when my application closed it.
+- What my application does between the two computers, such as copying a large file, and the screen carried
+  on side by side.
+- The screens sit among my own things, where I put them. What is around them can be used with a keyboard
+  alone and with a screen reader.
 - When something goes wrong, I can tell my users what, in my own words.
-- A script can see the screen and use it.
-- I can find out how far behind the screen is, and compare one release with the next.
+- A script can get a picture of a display, and type and click on it, while a person is using it too.
+- I can find out how long typing and clicking take to show, how far behind a changing picture is, and how
+  long a still one takes to be exact, measured alike in each release.
