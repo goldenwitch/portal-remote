@@ -18,7 +18,7 @@ A friend can't get something to work, and describing it over the phone is gettin
 in, we both see their screen, and I show them or do it for them. They stay in charge: they can see what
 I'm doing, and stop me.
 
-*It worked when* their problem is solved, and they're sure that I can't get in again unless they let me.
+*It worked when* their problem is solved, and once they end it, it's over.
 
 ## Bring a computer back
 
@@ -39,12 +39,6 @@ typing something that matters.
 I only need to check whether something finished, or press one button, and my phone is what I have.
 
 *It worked when* I was done in a minute, and didn't wish for a bigger screen.
-
-## Decide who can use my computer
-
-I've let people in before, and one of them shouldn't be able to come back. Or I just want to know who can.
-
-*It worked when* I can say who has access and who is connected now, and the person I removed is out.
 
 ## Put it in my own application
 
