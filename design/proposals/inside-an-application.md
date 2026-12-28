@@ -22,7 +22,7 @@ application's contract includes it, as Portal Contracts proposes in
 [A contract includes another](https://github.com/goldenwitch/portal-contracts/blob/main/proposals/including-a-contract.md).
 An application with no conversations of its own runs `remote.contract` as it is.
 
-The application ranks `remote_input` above its large transfers with `precede`, which keeps room for keys and pointer
+The application ranks `remote.input` above its large transfers with `precede`, which keeps room for keys and pointer
 movements while a transfer is waiting.
 
 ## A session
