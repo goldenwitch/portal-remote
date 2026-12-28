@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! What the shown side needs of the computer it runs on. `design/systems.md` says what each kind of
+//! computer has to do for it.
+
+use std::future::{Future, ready};
+
+use tokio::sync::watch;
+
+use crate::{Image, Input};
+
+/// One of the computer's displays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Display {
+    /// What it is known by, in at most 256 bytes. A display keeps its name when others come and go, and
+    /// when the computer restarts, as far as the computer can tell.
+    pub name: String,
+    /// What a person knows it by, such as its model, in at most 256 bytes.
+    pub label: String,
+    /// Its size in pixels, or why it can't be shown.
+    pub size: Result<(u64, u64), String>,
+}
+
+/// How a display's pixels lie in memory, where the computer has to work that out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub width: u64,
+    pub height: u64,
+    /// The bytes from the start of one row to the next.
+    pub stride: u64,
+    /// How each pixel's bytes are its colors, by the name Linux's DRM has for it, such as `xrgb8888`.
+    pub format: String,
+}
+
+/// A computer's displays, keyboard and pointer.
+pub trait System: Send + Sync + 'static {
+    /// A display being read.
+    type Capture: Capture;
+
+    /// The displays there are now, and each change to them.
+    fn displays(&self) -> watch::Receiver<Vec<Display>>;
+
+    /// Starts reading a display. It can take as long as a person takes to allow it. Dropping what it
+    /// returns gives up.
+    ///
+    /// # Errors
+    ///
+    /// Why it can't, for a person to read.
+    fn open(&self, display: &str) -> impl Future<Output = Result<Self::Capture, String>> + Send;
+
+    /// Does `input` here. What this computer has no way to do, such as press a key it does not have,
+    /// does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing can be done here any more, for a person to read.
+    fn act(&self, input: Input) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// How a display is read, or none where that is certain.
+    fn layout(&self, _display: &str) -> impl Future<Output = Option<Layout>> + Send {
+        ready(None)
+    }
+
+    /// Reads a display as `layout` says from now on, the ones being read included.
+    ///
+    /// # Errors
+    ///
+    /// Why it can't, for a person to read.
+    fn correct(
+        &self,
+        _display: &str,
+        _layout: Layout,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        ready(Err("this display's layout is certain".to_owned()))
+    }
+}
+
+/// A display being read, until it is dropped.
+pub trait Capture: Send + 'static {
+    /// What the display shows. The first call answers as soon as it can, and each one after it once the
+    /// display may have changed. It is asked only when the picture can be sent, so it reads the display
+    /// then. Dropping what it returns loses nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why the display can't be read any more, for a person to read.
+    fn next(&mut self) -> impl Future<Output = Result<Image, String>> + Send;
+}

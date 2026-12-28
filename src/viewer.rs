@@ -1,0 +1,914 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! The viewer. `design/session.md` holds the rules this side keeps.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use contracts_behaviors::typed::{Answer, Awaited, Given, Next, Source, Typed, stock};
+use contracts_behaviors::{ConversationId, Session};
+use tokio::sync::{Notify, watch};
+use tokio::time::{sleep, timeout};
+
+use crate::remote::{self, alive, control, displays, input, layout, picture};
+use crate::{Display, HERE_EVERY, Held, Image, Input, Layout, QUIET_AFTER};
+
+type Kinds<S> = remote::viewer::Kinds<S, (), (), (), ViewerInput, (), ()>;
+
+/// The viewer's bindings, which the application passes with its own.
+pub type ViewerBindings = remote::viewer::Bindings<(), (), (), ViewerInput, (), ()>;
+
+/// What the bindings keep for the viewer's inputs, which the type of a side's `Running` names.
+pub type ViewerInput = Arc<Grip>;
+
+/// The longest text one message carries, in bytes.
+const TEXT: usize = 4096;
+
+const LEFT: &str = "the viewer left";
+
+/// Whether the computer shown can be reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// There is no session, or nothing has been heard in it yet.
+    Apart,
+    /// It was heard less than two seconds after it was last asked.
+    Here,
+    /// Nothing has been heard for two seconds. The session goes on, and may come back.
+    Quiet,
+}
+
+/// The displays the computer has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Displays {
+    /// The displays, as last heard, or none before that. An empty list is a computer with no display.
+    pub list: Option<Vec<Display>>,
+    /// Why the computer no longer tells them, or does not, if it said.
+    pub refused: Option<String>,
+}
+
+/// One session, by its number among those joined.
+struct Joined<S: Session> {
+    number: u64,
+    kinds: Kinds<S>,
+}
+
+impl<S: Session> Clone for Joined<S> {
+    fn clone(&self) -> Self {
+        Self {
+            number: self.number,
+            kinds: self.kinds.clone(),
+        }
+    }
+}
+
+type Sessions<S> = watch::Receiver<Option<Joined<S>>>;
+
+/// Once the session numbered `number` is over, or left.
+async fn left<S: Session>(mut sessions: Sessions<S>, number: u64) {
+    let _ = sessions
+        .wait_for(|now| now.as_ref().is_none_or(|now| now.number != number))
+        .await;
+}
+
+/// A conversation this side opened, cancelled when dropped.
+struct Open<S: Session, R> {
+    kinds: Kinds<S>,
+    id: ConversationId,
+    answers: Awaited<R>,
+}
+
+impl<S: Session, R: Typed> Open<S, R> {
+    fn new(kinds: &Kinds<S>, answers: Awaited<R>) -> Self {
+        Self {
+            kinds: kinds.clone(),
+            id: answers.id(),
+            answers,
+        }
+    }
+
+    /// The other side's next message, or none once the conversation has ended.
+    async fn next(&mut self) -> Option<R> {
+        match self.answers.next().await {
+            Next::Received(message) => Some(message),
+            Next::End(_) => None,
+        }
+    }
+}
+
+impl<S: Session, R> Drop for Open<S, R> {
+    fn drop(&mut self) {
+        cancel(&self.kinds, self.id);
+    }
+}
+
+fn cancel<S: Session>(kinds: &Kinds<S>, id: ConversationId) {
+    // It is refused where the conversation has ended, which is as well.
+    let _ = kinds.cancel(id, LEFT);
+}
+
+/// Sees and uses one computer, over each session with it in turn. What it gives lasts from one session
+/// to the next: a picture goes on in the new one, and until then is out of date.
+///
+/// Many can share it. Each picture is received once, however many look at it.
+pub struct Viewer<S: Session> {
+    sessions: Arc<watch::Sender<Option<Joined<S>>>>,
+    presence: Arc<watch::Sender<Presence>>,
+    displays: Arc<watch::Sender<Displays>>,
+    pictures: Pictures,
+    /// The control the viewer has, which each of its users shares.
+    grip: tokio::sync::Mutex<Option<Arc<Grip>>>,
+}
+
+impl<S: Session> Default for Viewer<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: Session> Drop for Viewer<S> {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+impl<S: Session> Viewer<S> {
+    /// A viewer with no session yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sessions: Arc::new(watch::Sender::new(None)),
+            presence: Arc::new(watch::Sender::new(Presence::Apart)),
+            displays: Arc::default(),
+            pictures: Arc::default(),
+            grip: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// The bindings for one session, which the application passes with its own as it starts its side.
+    #[must_use]
+    pub fn bindings() -> ViewerBindings {
+        remote::viewer::Bindings {
+            alive: alive::Viewer::new(alive::ViewerSources {
+                context: Given::<()>::new(),
+                alive: |_, _| {
+                    stock::once(async {
+                        sleep(HERE_EVERY).await;
+                        alive::Alive::Here
+                    })
+                },
+            }),
+            control: control::Viewer::new(),
+            displays: displays::Viewer::new(),
+            input: input::Viewer::new(input::ViewerSources {
+                context: Given::<Arc<Grip>>::new(),
+                sending: |grip: Arc<Arc<Grip>>, _| Sender((*grip).clone()),
+            }),
+            layout: layout::Viewer::new(),
+            picture: picture::Viewer::new(),
+        }
+    }
+
+    /// Takes up a session, from what running its bindings gave, in place of the one before.
+    pub fn join(&self, kinds: Kinds<S>) {
+        let number = next_number();
+        self.sessions.send_replace(Some(Joined {
+            number,
+            kinds: kinds.clone(),
+        }));
+        tokio::spawn(hear(
+            kinds,
+            number,
+            self.sessions.clone(),
+            self.presence.clone(),
+        ));
+        self.look();
+    }
+
+    /// Ends Portal Remote's conversations, so that the session can finish. The pictures stay, out of
+    /// date, until another session is joined.
+    pub fn leave(&self) {
+        self.sessions.send_replace(None);
+        self.presence.send_replace(Presence::Apart);
+    }
+
+    /// Whether the computer can be reached, and each change to that.
+    #[must_use]
+    pub fn presence(&self) -> watch::Receiver<Presence> {
+        self.presence.subscribe()
+    }
+
+    /// The computer's displays, and each change to them.
+    #[must_use]
+    pub fn displays(&self) -> watch::Receiver<Displays> {
+        self.displays.subscribe()
+    }
+
+    /// Asks for the displays, over the session just joined.
+    fn look(&self) {
+        let sessions = self.sessions.subscribe();
+        let displays = self.displays.clone();
+        tokio::spawn(async move {
+            let Some(joined) = sessions.borrow().clone() else {
+                return;
+            };
+            tokio::select! {
+                () = left(sessions, joined.number) => {}
+                () = follow(&joined.kinds, &displays) => {}
+            }
+        });
+    }
+
+    /// A display's picture, kept up to date for as long as anyone holds it.
+    #[must_use]
+    pub fn picture(&self, display: &str) -> Picture {
+        let mut pictures = locked(&self.pictures);
+        let seen = match pictures.get(display) {
+            Some(shared) => shared.subscribe(),
+            None => {
+                let shared = Arc::new(watch::Sender::new(Seen::default()));
+                let seen = shared.subscribe();
+                pictures.insert(display.to_owned(), shared.clone());
+                tokio::spawn(show(
+                    display.to_owned(),
+                    shared,
+                    self.pictures.clone(),
+                    self.sessions.subscribe(),
+                ));
+                seen
+            }
+        };
+        Picture {
+            seen,
+            presence: self.presence.subscribe(),
+        }
+    }
+
+    /// One user's hold on the computer's keyboard and pointer, once the computer allows it, which can
+    /// take as long as a person takes to say so.
+    ///
+    /// # Errors
+    ///
+    /// Why it does not, for a person to read where the computer said.
+    pub async fn hands(&self) -> Result<Hands, NotTaken> {
+        let mut shared = self.grip.lock().await;
+        if let Some(hands) = shared.as_ref().and_then(|grip| grip.join(&self.presence)) {
+            return Ok(hands);
+        }
+        *shared = None;
+        let sessions = self.sessions.subscribe();
+        let joined = sessions.borrow().clone().ok_or(NotTaken::Apart)?;
+        let (grip, hands) = tokio::select! {
+            () = left(sessions.clone(), joined.number) => return Err(NotTaken::Apart),
+            taken = take(&joined.kinds, sessions, joined.number, &self.presence) => taken?,
+        };
+        *shared = Some(grip);
+        Ok(hands)
+    }
+
+    /// How a display's pixels are read, where the computer had to work that out.
+    ///
+    /// # Errors
+    ///
+    /// Why it does not say, as where its layout is certain.
+    pub async fn layout(&self, display: &str) -> Result<Layout, NotTaken> {
+        let display = display.to_owned();
+        self.lay(remote::Ask { display }.into()).await
+    }
+
+    /// Has the computer read a display as `layout` says, for everyone who sees it.
+    ///
+    /// # Errors
+    ///
+    /// Why it does not.
+    pub async fn correct(&self, display: &str, layout: Layout) -> Result<Layout, NotTaken> {
+        let correct = remote::Correct {
+            display: display.to_owned(),
+            width: layout.width,
+            height: layout.height,
+            stride: layout.stride,
+            format: layout.format,
+        };
+        self.lay(correct.into()).await
+    }
+
+    async fn lay(&self, asked: layout::Layout) -> Result<Layout, NotTaken> {
+        let joined = self.sessions.borrow().clone().ok_or(NotTaken::Apart)?;
+        let answers = joined.kinds.layout.open_awaited_when_room(asked, ()).await;
+        // A layout can't be cancelled: it is answered at once, or the session is over.
+        match answers.map_err(|_| NotTaken::Apart)?.next().await {
+            Next::Received(layout::Received::Laid(laid)) => Ok(Layout {
+                width: laid.width,
+                height: laid.height,
+                stride: laid.stride,
+                format: laid.format,
+            }),
+            Next::Received(layout::Received::Refused(no)) => Err(NotTaken::Refused(no.reason)),
+            Next::End(_) => Err(NotTaken::Apart),
+        }
+    }
+}
+
+/// Why the computer did not do as asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotTaken {
+    /// There is no session with it, or it ended first.
+    Apart,
+    /// It refused, and said why.
+    Refused(String),
+}
+
+impl fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Apart => f.write_str("there is no session with the computer"),
+            Self::Refused(reason) => write!(f, "the computer refused: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for NotTaken {}
+
+/// A number no session or control of this program has had.
+fn next_number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("nothing panics holding it")
+}
+
+/// Asks the computer whether it is there, and says how it answers, until the session is over.
+async fn hear<S: Session>(
+    kinds: Kinds<S>,
+    number: u64,
+    sessions: Arc<watch::Sender<Option<Joined<S>>>>,
+    presence: Arc<watch::Sender<Presence>>,
+) {
+    // Set under the session's lock, so that one session's news is never told of the next.
+    let tell = |now: Presence| {
+        let session = sessions.borrow();
+        if session
+            .as_ref()
+            .is_some_and(|joined| joined.number == number)
+        {
+            presence.send_if_modified(|before| std::mem::replace(before, now) != now);
+        }
+    };
+    tell(Presence::Apart);
+    let answering = async {
+        let opened = kinds.alive.open_awaited_when_room(remote::Here, ()).await;
+        let Ok(answers) = opened else { return };
+        let mut answers = Open::new(&kinds, answers);
+        // The session is over once the conversation ends, or the computer says it is leaving.
+        loop {
+            let answer = match timeout(QUIET_AFTER, answers.next()).await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    tell(Presence::Quiet);
+                    answers.next().await
+                }
+            };
+            match answer {
+                Some(alive::Received::Heard) => tell(Presence::Here),
+                Some(alive::Received::Leaving) | None => return,
+            }
+        }
+    };
+    tokio::select! {
+        () = left(sessions.subscribe(), number) => return,
+        () = answering => {}
+    }
+    tell(Presence::Apart);
+    sessions.send_if_modified(|now| now.take_if(|joined| joined.number == number).is_some());
+}
+
+/// Keeps `displays` as the computer tells them.
+async fn follow<S: Session>(kinds: &Kinds<S>, displays: &watch::Sender<Displays>) {
+    // At its limit, the computer is already telling them.
+    let Ok(answers) = kinds.displays.open_awaited(remote::Look, ()) else {
+        return;
+    };
+    let mut answers = Open::new(kinds, answers);
+    let mut list = Vec::new();
+    while let Some(told) = answers.next().await {
+        match told {
+            displays::Received::Display(it) => list.push(Display {
+                name: it.name,
+                label: it.label,
+                size: Ok((it.width, it.height)),
+            }),
+            displays::Received::Hidden(it) => list.push(Display {
+                name: it.name,
+                label: it.label,
+                size: Err(it.reason),
+            }),
+            displays::Received::Listed => {
+                displays.send_replace(Displays {
+                    list: Some(std::mem::take(&mut list)),
+                    refused: None,
+                });
+            }
+            displays::Received::Gone(gone) => {
+                displays.send_modify(|displays| displays.refused = Some(gone.reason));
+            }
+        }
+    }
+}
+
+/// What has been received of a display.
+#[derive(Clone, Default)]
+struct Seen {
+    image: Option<Arc<Image>>,
+    /// Whether the computer is still sending it.
+    live: bool,
+    ended: Option<String>,
+}
+
+type Pictures = Arc<Mutex<HashMap<String, Arc<watch::Sender<Seen>>>>>;
+
+/// A display's picture, as one user of the viewer has it.
+#[derive(Clone)]
+pub struct Picture {
+    seen: watch::Receiver<Seen>,
+    presence: watch::Receiver<Presence>,
+}
+
+/// The latest of a display's picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Latest {
+    /// The last whole picture, exactly as the display was when it was read, or none yet.
+    pub image: Option<Arc<Image>>,
+    /// Whether the computer is still sending it, and can be reached. Otherwise the image is out of date,
+    /// and MUST be shown so.
+    pub current: bool,
+    /// Why there will be no more of it, if the computer said. [`Viewer::picture`] asks for it again.
+    pub ended: Option<String>,
+}
+
+impl Picture {
+    /// The latest of it.
+    pub fn latest(&mut self) -> Latest {
+        let here = *self.presence.borrow_and_update() == Presence::Here;
+        let seen = self.seen.borrow_and_update();
+        Latest {
+            image: seen.image.clone(),
+            current: here && seen.live,
+            ended: seen.ended.clone(),
+        }
+    }
+
+    /// The latest of it, once that has changed since [`Picture::latest`] or this last gave it. False once
+    /// it never will.
+    pub async fn changed(&mut self) -> bool {
+        tokio::select! {
+            changed = self.seen.changed() => changed.is_ok(),
+            Ok(()) = self.presence.changed() => true,
+        }
+    }
+}
+
+/// Keeps `shared` as the computer sends the display, over each session in turn, until no one holds it or
+/// the computer ends it.
+async fn show<S: Session>(
+    display: String,
+    shared: Arc<watch::Sender<Seen>>,
+    pictures: Pictures,
+    mut sessions: Sessions<S>,
+) {
+    loop {
+        let receiving = async {
+            loop {
+                let joined = match sessions.wait_for(Option::is_some).await {
+                    Ok(joined) => joined.clone().expect("waited for"),
+                    Err(_) => return "the viewer is gone".to_owned(),
+                };
+                let ended = tokio::select! {
+                    () = left(sessions.clone(), joined.number) => None,
+                    ended = receive(&joined.kinds, &display, &shared) => ended,
+                };
+                shared.send_modify(|seen| seen.live = false);
+                if let Some(why) = ended {
+                    return why;
+                }
+                // The next session shows it again.
+                left(sessions.clone(), joined.number).await;
+            }
+        };
+        let ended = tokio::select! {
+            () = shared.closed() => None,
+            why = receiving => Some(why),
+        };
+        let mut pictures = locked(&pictures);
+        // Someone can have asked for it again since the last let it go.
+        if ended.is_some() || shared.receiver_count() == 0 {
+            pictures.remove(&display);
+            shared.send_modify(|seen| {
+                seen.live = false;
+                seen.ended = ended;
+            });
+            return;
+        }
+    }
+}
+
+/// Receives a display over one session, and why it ended, or none where the session did.
+async fn receive<S: Session>(
+    kinds: &Kinds<S>,
+    display: &str,
+    shared: &watch::Sender<Seen>,
+) -> Option<String> {
+    let show = remote::Show {
+        display: display.to_owned(),
+    };
+    let opened = kinds.picture.open_awaited_when_room(show, ()).await;
+    let mut answers = Open::new(kinds, opened.ok()?);
+    let mut drawing: Option<Arc<Image>> = None;
+    let unreadable = || Some("the computer sent a picture that can't be read".to_owned());
+    while let Some(sent) = answers.next().await {
+        match sent {
+            picture::Received::Sized(size) => match Image::blank(size.width, size.height) {
+                Some(blank) => drawing = Some(Arc::new(blank)),
+                None => return unreadable(),
+            },
+            // Copied where someone still holds the last whole picture, so that they never see part of
+            // the next.
+            picture::Received::Tile(tile) => {
+                let drawn = drawing
+                    .as_mut()
+                    .is_some_and(|image| Arc::make_mut(image).draw(tile.x, tile.y, &tile.data));
+                if !drawn {
+                    return unreadable();
+                }
+            }
+            picture::Received::Drawn => {
+                shared.send_modify(|seen| {
+                    seen.image.clone_from(&drawing);
+                    seen.live = true;
+                });
+            }
+            picture::Received::Refused(no) => return Some(no.reason),
+            picture::Received::Gone(gone) => return Some(gone.reason),
+        }
+    }
+    None
+}
+
+/// The viewer's use of the computer, from one `Control` until it stops, shared by its users.
+pub struct Grip {
+    queue: Mutex<Queue>,
+    added: Notify,
+    progress: watch::Sender<Progress>,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<Input>,
+    /// How many inputs have been put in the queue, in all.
+    count: u64,
+    /// What each user holds down.
+    users: HashMap<u64, BTreeSet<Held>>,
+    last_user: u64,
+    /// Nothing more goes in.
+    closed: bool,
+    /// Where the pointer was last put.
+    at: Option<crate::Point>,
+}
+
+#[derive(Clone, Default)]
+struct Progress {
+    /// How many inputs the computer has taken.
+    taken: u64,
+    stopped: Option<String>,
+}
+
+impl Queue {
+    fn holders(&self, held: Held) -> usize {
+        self.users
+            .values()
+            .filter(|user| user.contains(&held))
+            .count()
+    }
+
+    /// Puts `input` in the queue, and gives its number.
+    fn put(&mut self, input: Input) -> u64 {
+        if let Some(at) = input.at() {
+            self.at = Some(at.clone());
+        }
+        // Of moves still waiting one after another, the last is the one that matters.
+        if let (Input::Move(_), Some(last @ Input::Move(_))) = (&input, self.waiting.back_mut()) {
+            *last = input;
+        } else {
+            self.waiting.push_back(input);
+            self.count += 1;
+        }
+        self.count
+    }
+
+    /// Lets go of `held` for `user`, and releases it once no user holds it.
+    fn let_go(&mut self, user: u64, held: Held, release: Option<Input>) {
+        let had = self
+            .users
+            .get_mut(&user)
+            .is_some_and(|user| user.remove(&held));
+        if had
+            && self.holders(held) == 0
+            && let Some(release) = release
+        {
+            self.put(release);
+        }
+    }
+}
+
+impl Grip {
+    /// A new user of it, unless it is over.
+    fn join(self: &Arc<Self>, presence: &watch::Sender<Presence>) -> Option<Hands> {
+        let mut queue = locked(&self.queue);
+        if queue.closed {
+            return None;
+        }
+        queue.last_user += 1;
+        let user = queue.last_user;
+        queue.users.insert(user, BTreeSet::new());
+        Some(Hands {
+            grip: self.clone(),
+            user,
+            presence: presence.subscribe(),
+        })
+    }
+
+    /// Takes nothing more, and drops what was not sent.
+    fn stop(&self, why: &str) {
+        {
+            let mut queue = locked(&self.queue);
+            queue.closed = true;
+            queue.waiting.clear();
+            queue.users.clear();
+        }
+        self.added.notify_one();
+        self.progress.send_if_modified(|progress| {
+            let first = progress.stopped.is_none();
+            if first {
+                progress.stopped = Some(why.to_owned());
+            }
+            first
+        });
+    }
+}
+
+/// Takes control over one session, with its first user.
+async fn take<S: Session>(
+    kinds: &Kinds<S>,
+    sessions: Sessions<S>,
+    session: u64,
+    presence: &watch::Sender<Presence>,
+) -> Result<(Arc<Grip>, Hands), NotTaken> {
+    // The shown side takes one at a time, and tells one's inputs from another's by its number.
+    let number = next_number();
+    let opened = kinds
+        .control
+        .open_awaited_when_room(remote::Control { number }, ())
+        .await;
+    let mut answers = Open::new(kinds, opened.map_err(|_| NotTaken::Apart)?);
+    match answers.next().await {
+        Some(control::Received::Taking) => {}
+        Some(control::Received::Refused(no)) => return Err(NotTaken::Refused(no.reason)),
+        _ => return Err(NotTaken::Apart),
+    }
+    let grip = Arc::new(Grip {
+        queue: Mutex::default(),
+        added: Notify::new(),
+        progress: watch::Sender::default(),
+    });
+    let inputs = kinds
+        .input
+        .open_when_room(remote::Begin { number }, grip.clone())
+        .await
+        .map_err(|_| NotTaken::Apart)?;
+    let hands = grip.join(presence).expect("just made");
+    let (kinds, held) = (kinds.clone(), grip.clone());
+    tokio::spawn(async move {
+        let following = async {
+            loop {
+                match answers.next().await {
+                    Some(control::Received::Took(took)) => {
+                        held.progress
+                            .send_modify(|progress| progress.taken = took.through);
+                    }
+                    Some(control::Received::Stopped(stopped)) => return stopped.reason,
+                    _ => return "the session ended".to_owned(),
+                }
+            }
+        };
+        let why = tokio::select! {
+            () = left(sessions, session) => LEFT.to_owned(),
+            why = following => why,
+        };
+        held.stop(&why);
+        // What is still on its way would be ignored.
+        cancel(&kinds, inputs);
+    });
+    // Until it is heard, nothing would be sent.
+    let mut heard = presence.subscribe();
+    let mut progress = grip.progress.subscribe();
+    tokio::select! {
+        _ = heard.wait_for(|now| *now == Presence::Here) => Ok((grip, hands)),
+        _ = progress.wait_for(|now| now.stopped.is_some()) => Err(NotTaken::Apart),
+    }
+}
+
+/// Sends what is in a grip's queue.
+struct Sender(Arc<Grip>);
+
+impl Source<input::Sending> for Sender {
+    fn next(&mut self) -> Answer<'_, input::Sending> {
+        Box::pin(async move {
+            loop {
+                {
+                    let mut queue = locked(&self.0.queue);
+                    if let Some(input) = queue.waiting.pop_front() {
+                        return Ok(said(input));
+                    }
+                    if queue.closed {
+                        return Ok(input::Sending::Done);
+                    }
+                }
+                self.0.added.notified().await;
+            }
+        })
+    }
+}
+
+fn said(input: Input) -> input::Sending {
+    match input {
+        Input::Key { code, down } => remote::Key { code, down }.into(),
+        Input::Text(text) => remote::Text { text }.into(),
+        Input::Move(at) => remote::Move {
+            display: at.display,
+            x: at.x,
+            y: at.y,
+        }
+        .into(),
+        Input::Button { at, button, down } => remote::Button {
+            display: at.display,
+            x: at.x,
+            y: at.y,
+            button: button.number(),
+            down,
+        }
+        .into(),
+        Input::Scroll { at, across, along } => remote::Scroll {
+            display: at.display,
+            x: at.x,
+            y: at.y,
+            across: across.cast_unsigned(),
+            along: along.cast_unsigned(),
+        }
+        .into(),
+    }
+}
+
+/// One user's hold on the computer's keyboard and pointer, such as a person at a page, or a script.
+///
+/// Dropping it releases what it holds down that no other user does. An application whose user is reached
+/// over a connection, such as a page's, drops it when that connection goes quiet.
+pub struct Hands {
+    grip: Arc<Grip>,
+    user: u64,
+    presence: watch::Receiver<Presence>,
+}
+
+/// Why an input was not sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotSent {
+    /// The computer can't be reached for now. What is done meanwhile would be done to a picture that is
+    /// out of date, so it is dropped, except that keys and buttons can be released.
+    Quiet,
+    /// The computer stopped taking inputs, and why. [`Viewer::hands`] asks again.
+    Stopped(String),
+}
+
+impl fmt::Display for NotSent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Quiet => f.write_str("the computer can't be reached for now"),
+            Self::Stopped(why) => write!(f, "the computer stopped taking input: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for NotSent {}
+
+impl Hands {
+    /// Sends `input`. A key or button that another user already holds stays down until each lets it go.
+    ///
+    /// # Errors
+    ///
+    /// Why it was not sent.
+    pub fn send(&self, input: Input) -> Result<Arrival, NotSent> {
+        let holds = input.holds();
+        let releases = matches!(holds, Some((_, false)));
+        let here = *self.presence.borrow() == Presence::Here;
+        let mut queue = locked(&self.grip.queue);
+        if queue.closed {
+            drop(queue);
+            let progress = self.grip.progress.borrow();
+            let why = progress.stopped.clone().unwrap_or_default();
+            return Err(NotSent::Stopped(why));
+        }
+        if !here && !releases {
+            return Err(NotSent::Quiet);
+        }
+        match (holds, input) {
+            (Some((held, true)), input) => {
+                let first = queue.holders(held) == 0;
+                queue.users.entry(self.user).or_default().insert(held);
+                if first {
+                    queue.put(input);
+                }
+            }
+            (Some((held, false)), input) => queue.let_go(self.user, held, Some(input)),
+            (None, Input::Text(text)) => {
+                let mut rest = text.as_str();
+                while !rest.is_empty() {
+                    let (now, later) = rest.split_at(rest.floor_char_boundary(TEXT));
+                    queue.put(Input::Text(now.to_owned()));
+                    rest = later;
+                }
+            }
+            (None, input) => {
+                queue.put(input);
+            }
+        }
+        let number = queue.count;
+        drop(queue);
+        self.grip.added.notify_one();
+        Ok(Arrival {
+            number,
+            progress: self.grip.progress.subscribe(),
+        })
+    }
+}
+
+impl Drop for Hands {
+    fn drop(&mut self) {
+        let mut queue = locked(&self.grip.queue);
+        let held: Vec<_> = queue
+            .users
+            .get(&self.user)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        for held in held {
+            let release = held.release(queue.at.as_ref());
+            queue.let_go(self.user, held, release);
+        }
+        queue.users.remove(&self.user);
+        // The last one's going ends the control, once what is waiting has gone.
+        queue.closed |= queue.users.is_empty();
+        drop(queue);
+        self.grip.added.notify_one();
+    }
+}
+
+/// An input on its way.
+#[derive(Clone)]
+pub struct Arrival {
+    number: u64,
+    progress: watch::Receiver<Progress>,
+}
+
+/// The computer stopped taking inputs before it said it had this one, and why. It may have had it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unarrived(pub String);
+
+impl fmt::Display for Unarrived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the computer did not say it had it: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unarrived {}
+
+impl Arrival {
+    /// Resolves once the computer has done it.
+    ///
+    /// # Errors
+    ///
+    /// The computer stopped taking inputs without saying it had this one.
+    pub async fn arrived(mut self) -> Result<(), Unarrived> {
+        let number = self.number;
+        let now = self
+            .progress
+            .wait_for(|now| now.taken >= number || now.stopped.is_some())
+            .await
+            .map_err(|_| Unarrived("the viewer left".to_owned()))?;
+        if now.taken >= number {
+            Ok(())
+        } else {
+            Err(Unarrived(now.stopped.clone().unwrap_or_default()))
+        }
+    }
+}

@@ -7,6 +7,11 @@ Portal Remote is a library, for applications that show one computer on another.
 [Portal Rescue](https://github.com/goldenwitch/portal-rescue) is one.
 
 [The journeys](design/README.md) say what people do with it, and how to tell that it worked.
+[Inside an application](design/inside-an-application.md) shows how to put it to work, and
+[the documents](design/documents.md) list the rest, and what comes next.
+
+It is at its start: the viewer and the computer shown work together, over a made-up computer. It can't read a
+real display yet.
 
 ## Develop it
 

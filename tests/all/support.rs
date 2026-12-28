@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! A made-up computer, and a session in memory whose connection can be lost for a while.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+
+use contracts_behaviors::testing::within;
+use contracts_behaviors::{Contracted, Side};
+use contracts_portal::memory::{self, Memory};
+use contracts_portal::{Ended, Session, Stream};
+use portal::NotStarted;
+use portal_remote::{
+    Capture, Display, Image, Input, Latest, Layout, Picture, Sharing, System, Viewer, remote, shown,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
+
+/// A computer whose displays show what a test puts on them, and which notes what is done to it.
+pub struct Computer {
+    pub displays: watch::Sender<Vec<Display>>,
+    screens: Mutex<HashMap<String, watch::Sender<Image>>>,
+    done: Mutex<Vec<Input>>,
+    /// How many times a display has been opened.
+    pub opened: AtomicUsize,
+    pub layout: Mutex<Option<Layout>>,
+}
+
+impl Computer {
+    /// With the display `main`, of 100 by 70 pixels.
+    pub fn new() -> Arc<Self> {
+        let computer = Self {
+            displays: watch::Sender::new(vec![display("main")]),
+            screens: Mutex::default(),
+            done: Mutex::default(),
+            opened: AtomicUsize::new(0),
+            layout: Mutex::new(None),
+        };
+        computer.show("main", image(100, 70, 1));
+        Arc::new(computer)
+    }
+
+    /// Puts `image` on `display`.
+    pub fn show(&self, display: &str, image: Image) {
+        let mut screens = self.screens.lock().unwrap();
+        match screens.get(display) {
+            Some(screen) => drop(screen.send_replace(image)),
+            None => drop(screens.insert(display.to_owned(), watch::Sender::new(image))),
+        }
+    }
+
+    /// Unplugs `display`.
+    pub fn unplug(&self, display: &str) {
+        self.screens.lock().unwrap().remove(display);
+    }
+
+    /// What has been done since this was last asked.
+    pub fn done(&self) -> Vec<Input> {
+        std::mem::take(&mut self.done.lock().unwrap())
+    }
+}
+
+pub fn display(name: &str) -> Display {
+    Display {
+        name: name.to_owned(),
+        label: format!("The {name} display"),
+        size: Ok((100, 70)),
+    }
+}
+
+/// An image whose pixels depend on `seed`.
+pub fn image(width: u64, height: u64, seed: u64) -> Image {
+    let pixels = (0..width * height * 4).map(|at| ((at * seed) % 251) as u8);
+    Image::new(width, height, pixels.collect()).expect("an image")
+}
+
+pub fn key(code: u64, down: bool) -> Input {
+    Input::Key { code, down }
+}
+
+impl System for Computer {
+    type Capture = Reading;
+
+    fn displays(&self) -> watch::Receiver<Vec<Display>> {
+        self.displays.subscribe()
+    }
+
+    async fn open(&self, display: &str) -> Result<Reading, String> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        let screens = self.screens.lock().unwrap();
+        let screen = screens
+            .get(display)
+            .ok_or_else(|| format!("there is no display {display}"))?;
+        let mut reading = Reading(screen.subscribe());
+        reading.0.mark_changed();
+        Ok(reading)
+    }
+
+    async fn act(&self, input: Input) -> Result<(), String> {
+        self.done.lock().unwrap().push(input);
+        Ok(())
+    }
+
+    async fn layout(&self, _display: &str) -> Option<Layout> {
+        self.layout.lock().unwrap().clone()
+    }
+
+    async fn correct(&self, _display: &str, layout: Layout) -> Result<(), String> {
+        if layout.stride < layout.width * 4 {
+            return Err("a row is longer than its stride".to_owned());
+        }
+        *self.layout.lock().unwrap() = Some(layout);
+        Ok(())
+    }
+}
+
+pub struct Reading(watch::Receiver<Image>);
+
+impl Capture for Reading {
+    async fn next(&mut self) -> Result<Image, String> {
+        let changed = self.0.changed().await;
+        changed.map_err(|_| "the display was unplugged".to_owned())?;
+        Ok(self.0.borrow_and_update().clone())
+    }
+}
+
+/// A session in memory. What is written while its connection is lost waits, and arrives once it is back,
+/// as over a portal that finds its peer again.
+pub struct Line {
+    inner: Memory,
+    up: watch::Receiver<bool>,
+}
+
+async fn is_up(mut up: watch::Receiver<bool>) {
+    if up.wait_for(|up| *up).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+impl Session for Line {
+    type Stream = Thread;
+
+    async fn open_stream(&self) -> io::Result<Thread> {
+        let inner = self.inner.open_stream().await?;
+        Ok(Thread::new(inner, self.up.clone()))
+    }
+
+    async fn accept_stream(&self) -> Option<Thread> {
+        let inner = self.inner.accept_stream().await?;
+        is_up(self.up.clone()).await;
+        Some(Thread::new(inner, self.up.clone()))
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn unacked(&self) -> u64 {
+        self.inner.unacked()
+    }
+
+    fn started(&self) -> impl Future<Output = Result<(), NotStarted>> + Send + 'static {
+        self.inner.started()
+    }
+
+    fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.inner.ended()
+    }
+}
+
+pub struct Thread {
+    inner: <Memory as Session>::Stream,
+    up: watch::Receiver<bool>,
+    waiting: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Thread {
+    fn new(inner: <Memory as Session>::Stream, up: watch::Receiver<bool>) -> Self {
+        Self {
+            inner,
+            up,
+            waiting: None,
+        }
+    }
+}
+
+impl Stream for Thread {
+    fn number(&self) -> u64 {
+        self.inner.number()
+    }
+    fn reset(&self, code: u64) {
+        self.inner.reset(code);
+    }
+    fn reset_by_peer(&self) -> Option<u64> {
+        self.inner.reset_by_peer()
+    }
+    fn done(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.inner.done()
+    }
+    fn close(self) -> impl Future<Output = Ended> + Send + 'static {
+        self.inner.close()
+    }
+}
+
+impl AsyncRead for Thread {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.waiting.is_none() && !*self.up.borrow() {
+            self.waiting = Some(Box::pin(is_up(self.up.clone())));
+        }
+        if let Some(waiting) = &mut self.waiting {
+            ready!(waiting.as_mut().poll(cx));
+            self.waiting = None;
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Thread {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// One session between the two.
+pub struct Shared {
+    pub sharing: Sharing,
+    /// Whether the connection carries anything.
+    pub up: watch::Sender<bool>,
+    pub handle: Memory,
+    pub viewing: remote::viewer::Running<Line, (), (), (), ViewerInput, (), ()>,
+    pub showing: remote::shown::Running<Line>,
+}
+
+/// What the viewer's inputs keep, which the library names for itself.
+type ViewerInput = portal_remote::ViewerInput;
+
+/// Starts a session for `viewer` with `computer`, which has not let it in yet.
+pub async fn session(viewer: &Viewer<Line>, computer: &Arc<Computer>) -> Shared {
+    let (up, is_up) = watch::channel(true);
+    let (zero, one) = memory::pair();
+    let handle = zero.handle();
+    let side = async |inner: Memory, side| {
+        let up = is_up.clone();
+        let line = Line { inner, up };
+        let settings = contracts::check::Session::default();
+        Contracted::start_with(line, remote::contract(), side, &settings).await
+    };
+    let zero = side(zero, Side::Zero).await.expect("a side");
+    let one = side(one, Side::One).await.expect("a side");
+    let (viewing, showing) = if remote::viewer::SIDE == Side::Zero {
+        (zero, one)
+    } else {
+        (one, zero)
+    };
+    let (bindings, sharing) = shown(computer.clone());
+    let showing = bindings.run(showing).expect("the shown side's bindings");
+    let viewing = Viewer::<Line>::bindings()
+        .run(viewing)
+        .expect("the viewer's bindings");
+    viewer.join(viewing.kinds());
+    Shared {
+        sharing,
+        up,
+        handle,
+        viewing,
+        showing,
+    }
+}
+
+/// A viewer that has been let in to a computer.
+pub async fn let_in() -> (Viewer<Line>, Arc<Computer>, Shared) {
+    let (viewer, computer) = (Viewer::new(), Computer::new());
+    let shared = session(&viewer, &computer).await;
+    shared.sharing.allow();
+    (viewer, computer, shared)
+}
+
+/// The latest of `picture`, once it is as `wanted`.
+pub async fn until(picture: &mut Picture, wanted: impl Fn(&Latest) -> bool) -> Latest {
+    within(async {
+        loop {
+            let latest = picture.latest();
+            if wanted(&latest) {
+                return latest;
+            }
+            assert!(picture.changed().await, "it never will: {latest:?}");
+        }
+    })
+    .await
+}
+
+/// Whether `latest` is up to date and shows `image`.
+pub fn is(latest: &Latest, image: &Image) -> bool {
+    latest.current && latest.image.as_deref() == Some(image)
+}
