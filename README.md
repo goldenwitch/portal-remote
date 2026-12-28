@@ -7,6 +7,9 @@ you reach needs no public address.
 Portal Remote is a library, for applications that show one computer on another.
 [Portal Rescue](https://github.com/goldenwitch/portal-rescue) is one.
 
+[The design](design/README.md) says what it should be like to use, how someone is let in, and what the
+parts are.
+
 ## Develop it
 
 You need the current stable Rust.
