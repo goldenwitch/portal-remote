@@ -11,9 +11,6 @@
 //!
 //! While the console is what is shown, the pointer selects and pastes text there, or is told to the program that asks
 //! for it (`console.rs`). A program that has taken the displays over gets it as that of a mouse.
-//!
-//! It is not for a desktop. One can draw where neither way sees it, and doesn't tell how its keyboard is laid out or
-//! where its displays lie. A desktop is to have a [`System`] that asks the desktop.
 
 mod console;
 mod fbdev;
