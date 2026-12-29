@@ -93,7 +93,9 @@ jobs:
 
       # What each machine's monitor shows is what the viewer sees, and what is typed and clicked arrives.
       - name: Bench
-        run: bench/linux.py --keep machines
+        run: |
+          lscpu | grep 'Model name'
+          bench/linux.py --keep machines
 
       - name: Keep what the machines showed
         if: failure()
