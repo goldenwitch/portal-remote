@@ -5,7 +5,7 @@ use contracts_behaviors::Contracted;
 use contracts_behaviors::testing::within;
 use portal::Portal;
 use portal_dropspot::testing::{Community, settings};
-use portal_remote::{Connection, NotSent, Presence, Viewer, remote, shown};
+use portal_remote::{Connection, NotSent, NotTaken, Presence, Viewer, remote, shown};
 
 use crate::support::{Computer, image, is, key, ready, until};
 
@@ -48,10 +48,9 @@ async fn a_display_is_seen_and_a_key_pressed_over_a_portal() {
     until(&mut picture, |latest| is(latest, &image(100, 70, 2))).await;
     assert_eq!(*presence.borrow(), Presence::Here);
     assert_eq!(computer.done(), [key(4, false)]);
-    let lost = "the connection was lost".to_owned();
     assert_eq!(
         viewer.send(key(5, true)).err(),
-        Some(NotSent::Stopped(lost))
+        Some(NotSent::NotTaken(NotTaken::Lost))
     );
     ready(&viewer).await;
     let pressed = viewer.send(key(5, true)).expect("sent");

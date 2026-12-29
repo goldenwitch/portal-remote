@@ -5,11 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use contracts_behaviors::testing::{idle, within};
-use portal_remote::{NotSent, Presence, Unarrived};
+use portal_remote::{Ended, NotSent, NotTaken, Presence, Unarrived};
 
 use crate::support::{image, is, key, let_in, ready, session, until};
-
-const LOST: &str = "the connection was lost";
 
 #[tokio::test(start_paused = true)]
 async fn keys_are_released_and_what_was_sent_meanwhile_is_never_done() {
@@ -29,10 +27,10 @@ async fn keys_are_released_and_what_was_sent_meanwhile_is_never_done() {
     idle().await;
     assert_eq!(*viewer.presence().borrow(), Presence::Lost);
     let late = viewer.send(key(5, true)).err();
-    assert_eq!(late, Some(NotSent::Stopped(LOST.to_owned())));
+    assert_eq!(late, Some(NotSent::NotTaken(NotTaken::Lost)));
     assert_eq!(
         within(blind.arrived()).await,
-        Err(Unarrived::Stopped(LOST.to_owned()))
+        Err(Unarrived::NotTaken(NotTaken::Lost))
     );
 
     shared.mend();
@@ -165,7 +163,7 @@ async fn restarting(end: impl FnOnce(&crate::support::Shared)) {
     assert!(latest.image.is_some() && !latest.current && latest.ended.is_none());
     assert!(matches!(
         viewer.send(key(4, true)),
-        Err(NotSent::Stopped(_))
+        Err(NotSent::NotTaken(NotTaken::Apart))
     ));
 
     computer.show("main", image(100, 70, 3));
@@ -206,13 +204,13 @@ async fn why_one_session_was_stopped_is_not_told_of_the_next() {
     let (viewer, computer, shared) = let_in().await;
     shared.sharing.stop("enough");
     idle().await;
-    let refused = || viewer.displays().borrow().refused.clone();
-    assert_eq!(refused().as_deref(), Some("enough"));
+    let ended = || viewer.displays().borrow().ended.clone();
+    assert_eq!(ended(), Some(Ended::Stopped("enough".to_owned())));
     viewer.leave();
     // No one has let it in to this one yet.
     let _next = session(&viewer, &computer).await;
     idle().await;
-    assert_eq!(refused(), None);
+    assert_eq!(ended(), None);
 }
 
 #[tokio::test(start_paused = true)]

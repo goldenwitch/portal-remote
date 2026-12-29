@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! What the shown side needs of the computer it runs on.
 
-use std::future::{Future, ready};
+use std::future::Future;
 
 use tokio::sync::watch;
 
@@ -28,15 +28,13 @@ pub enum NotDone {
     All(String),
 }
 
-/// How a display's pixels lie in memory, where the computer has to work that out.
+/// Why a display can't be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Layout {
-    pub width: u64,
-    pub height: u64,
-    /// The bytes from the start of one row to the next.
-    pub stride: u64,
-    /// How each pixel's bytes are its colors, by the name Linux's DRM has for it, such as `xrgb8888`.
-    pub format: String,
+pub enum NoPicture {
+    /// The computer has no such display, or no longer, as one that was unplugged.
+    Gone,
+    /// It has, and what it shows can't be read, for a person to read why.
+    Unreadable(String),
 }
 
 /// A computer's displays, keyboard and pointer.
@@ -53,8 +51,8 @@ pub trait System: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Why it can't, for a person to read.
-    fn open(&self, display: &str) -> impl Future<Output = Result<Self::Capture, String>> + Send;
+    /// Why it can't.
+    fn open(&self, display: &str) -> impl Future<Output = Result<Self::Capture, NoPicture>> + Send;
 
     /// Does `input` here. Text comes out as it is, whatever keys are held down, and a button is let go wherever it
     /// is said to be. What this returns is dropped when the viewer is stopped, which cuts the input short, such as
@@ -66,25 +64,6 @@ pub trait System: Send + Sync + 'static {
     /// key it does not have, a character its keyboard can't type, or a place that is not on a display. It is never
     /// for letting go of what was pressed: where that fails, nothing can be done here any more.
     fn act(&self, input: Input) -> impl Future<Output = Result<(), NotDone>> + Send;
-
-    /// How a display is read, or none where the computer did not have to work that out.
-    fn layout(&self, _display: &str) -> impl Future<Output = Option<Layout>> + Send {
-        ready(None)
-    }
-
-    /// Reads a display as `layout` says from now on, the ones being read included. A layout that reads
-    /// past the display's memory is refused.
-    ///
-    /// # Errors
-    ///
-    /// Why it can't, for a person to read.
-    fn correct(
-        &self,
-        _display: &str,
-        _layout: Layout,
-    ) -> impl Future<Output = Result<(), String>> + Send {
-        ready(Err("this display's layout is certain".to_owned()))
-    }
 }
 
 /// A display being read, until it is dropped.
@@ -96,6 +75,6 @@ pub trait Capture: Send + 'static {
     ///
     /// # Errors
     ///
-    /// Why the display can't be read any more, for a person to read.
-    fn next(&mut self) -> impl Future<Output = Result<Image, String>> + Send;
+    /// Why the display can't be read any more.
+    fn next(&mut self) -> impl Future<Output = Result<Image, NoPicture>> + Send;
 }

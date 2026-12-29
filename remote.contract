@@ -3,14 +3,16 @@
 #
 # Names, labels and sizes are of the computer's displays. Positions are in a display's pixels, from its
 # top left. A reason is for a person to read.
+#
+# Stopped says that the person at the computer shown, or its application, didn't let the viewer in or no longer
+# does, for the rest of the session. Leaving says that the session is ending. Each ends its conversation.
 
 # The displays: those that can be shown, and those that can't, with why. Listed ends the list, and the
-# whole list is sent again when anything in it changes. Gone says that no more will be sent, and Leaving that
-# the session is ending.
+# whole list is sent again when anything in it changes.
 kind displays = viewer:Look looking
 looking = shown:Display(name text 256, label text 256, width u64, height u64) looking
         / shown:Hidden(name text 256, label text 256, reason text 1024) looking
-        / shown:Listed looking / shown:Gone(reason text 1024) / shown:Leaving
+        / shown:Listed looking / shown:Stopped(reason text 1024) / shown:Leaving
 limit displays 1
 pace displays shown 64
 cancel displays viewer 256
@@ -19,23 +21,26 @@ cancel displays viewer 256
 # of 64 by 64 pixels from its top left, smaller at the right and bottom edges. Tile is the one x across
 # and y down, from 0: its rows of pixels from the top, each pixel a red, green and blue byte and then 255, in
 # zlib's format (RFC 1950). Drawn says that the picture is now exactly the display as it was read, and Next
-# asks for it again once the display differs. Gone says that no more will be sent, and Leaving that the
-# session is ending.
+# asks for it again once the display differs. Gone says that the computer has no such display, or no longer, and
+# Unreadable that what it shows can't be read, and why.
 kind picture = viewer:Show(display text 256) opening
-opening = shown:Refused(reason text 1024) / shown:Leaving / shown:Sized(width u64, height u64) drawing
+opening = shown:Stopped(reason text 1024) / shown:Leaving / shown:Gone / shown:Unreadable(reason text 1024)
+        / shown:Sized(width u64, height u64) drawing
 drawing = shown:Tile(x u64, y u64, data bytes 32768) drawing / shown:Drawn drawn
-        / shown:Sized(width u64, height u64) drawing / shown:Gone(reason text 1024) / shown:Leaving
+        / shown:Sized(width u64, height u64) drawing / shown:Stopped(reason text 1024) / shown:Leaving
+        / shown:Gone / shown:Unreadable(reason text 1024)
 drawn = viewer:Next drawing
 limit picture 16
 cancel picture viewer 256
 
 # Using the computer. Taking says that the shown side does the inputs that are sent with this number, Took
-# how many of them it has done with in all, and Stopped that it does no more. Skipped says that one of them,
-# by its place among them from 1, was not done at all, and why. It comes before the Took that counts it.
+# how many of them it has done with in all, and Broken that it does no more until it is asked again, and
+# why. Skipped says that one of them, by its place among them from 1, was not done at all, and why. It
+# comes before the Took that counts it.
 kind control = viewer:Control(number u64) deciding
-deciding = shown:Refused(reason text 1024) / shown:Taking controlling
+deciding = shown:Stopped(reason text 1024) / shown:Broken(reason text 1024) / shown:Taking controlling
 controlling = shown:Took(through u64) controlling / shown:Skipped(place u64, reason text 1024) controlling
-            / shown:Stopped(reason text 1024)
+            / shown:Stopped(reason text 1024) / shown:Broken(reason text 1024)
 limit control 1
 cancel control viewer 256
 
@@ -55,16 +60,6 @@ sending = viewer:Key(code u64, down bool) sending
 limit input 1
 pace input viewer 64
 cancel input viewer 256
-
-# How a display's pixels lie in memory, where the shown side had to work that out: Ask gives the layout it
-# uses, and Correct replaces it for every picture of that display. The stride is the bytes from the start of
-# one row to the next. The format is Linux's DRM name for how a pixel's bytes are its colors, such as
-# xrgb8888.
-kind layout = viewer:Ask(display text 256) laying
-            / viewer:Correct(display text 256, width u64, height u64, stride u64, format text 32) laying
-laying = shown:Laid(width u64, height u64, stride u64, format text 32) / shown:Refused(reason text 1024)
-limit layout 1
-cancel layout viewer 256
 
 precede control picture
 precede input picture

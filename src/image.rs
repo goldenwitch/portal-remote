@@ -13,8 +13,9 @@ const TILE: usize = 64;
 /// The bytes a pixel takes.
 const PIXEL: usize = 4;
 
-/// The most pixels an image has, so that what a peer says of its size cannot exhaust memory.
-const MOST: u64 = 1 << 26;
+/// The most pixels an image has, which is as many as an 8K display's and a few more: what a peer says of its size
+/// takes memory.
+const MOST: u64 = 1 << 25;
 
 /// What a display shows, in RGBA, by rows from the top left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +27,7 @@ pub struct Image {
 
 impl Image {
     /// An image of `pixels`, whose alpha is taken as opaque, or none if they are not `width` by `height` of them, or there are none or
-    /// more than 67,108,864.
+    /// more than 33,554,432.
     #[must_use]
     pub fn new(width: u64, height: u64, mut pixels: Vec<u8>) -> Option<Self> {
         let (width, height, length) = sizes(width, height)?;
@@ -138,6 +139,9 @@ impl Image {
         let inflated = ZlibDecoder::new(data)
             .take(length as u64 + 1)
             .read_to_end(&mut pixels);
+        for pixel in pixels.as_chunks_mut::<PIXEL>().0 {
+            pixel[PIXEL - 1] = u8::MAX;
+        }
         (inflated.is_ok() && pixels.len() == length).then_some(pixels)
     }
 
@@ -228,7 +232,8 @@ mod tests {
     fn a_size_that_would_exhaust_memory_is_refused() {
         assert!(Image::blank(0, 10).is_none());
         assert!(Image::blank(u64::MAX, 2).is_none());
-        assert!(Image::blank(1 << 14, 1 << 14).is_none());
+        assert!(Image::blank(1 << 13, 1 << 13).is_none());
+        assert!(Image::blank(7680, 4320).is_some());
         assert!(Image::new(2, 2, vec![0; 15]).is_none());
     }
 }

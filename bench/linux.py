@@ -5,11 +5,12 @@ monitor shows, as QEMU says, and what it types against what arrives.
 
     bench/linux.py [--keep <folder>] [<machine>...]
 
-Each machine has a different graphics card, and boots Ubuntu's kernel. They run side by side, without KVM where
-there is none. Needs, on Ubuntu 24.04: qemu-system-x86, ovmf, busybox-static, cpio, zstd, musl-tools,
+Each machine has a different graphics card, and boots Ubuntu's kernel. As many run side by side as there are
+processors, without KVM where there is none. Needs, on Ubuntu 24.04: qemu-system-x86, ovmf, busybox-static, cpio, zstd, musl-tools,
 linux-image-generic, and Rust's x86_64-unknown-linux-musl target. Reading the kernel needs root.
 """
 import argparse
+import concurrent.futures
 import glob
 import json
 import os
@@ -25,7 +26,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 TARGET = 'x86_64-unknown-linux-musl'
-SECONDS = 90
+SECONDS = 300
 
 
 class Kind:
@@ -81,8 +82,11 @@ while read -r line; do
     console) bench console ;;
     words) printf '\033[2J\033[10;11Halpha bravo charlie\033[25;61Hdelta echo\033[14;1H' >/dev/tty1; echo "DONE words" ;;
     told) printf '\033[?1000h' >/dev/tty1; echo "DONE told" ;;
+    pasting) bench pasting & pasting=$!; sleep 1; echo "DONE pasting" ;;
+    rest) sleep 1; echo "DONE rest" ;;
     deaf) kill -STOP $(cat /tmp/reader); echo "DONE deaf" ;;
-    heard) kill -CONT $(cat /tmp/reader); echo "DONE heard" ;;
+    # A key pressed while a paste waits can have the kernel wait for itself, so the other's ends first.
+    heard) kill $pasting; sleep 1; kill -CONT $(cat /tmp/reader); echo "DONE heard" ;;
     fill) (printf '\033[2J\033[H'; for row in $(seq 29); do printf '%079d\r\n' $row; done) >/dev/tty1; echo "DONE fill" ;;
     untold) printf '\033[?1000l' >/dev/tty1; echo "DONE untold" ;;
     unplug*) for card in /sys/class/drm/card*-${line#unplug }; do echo off >$card/status; done; echo "DONE unplug" ;;
@@ -289,23 +293,22 @@ class Machine:
         heard = open(self.said.name).read()
         self.check('BTN_LEFT' not in heard, 'a pointer was pressed as well as what is on the console')
         self.ask('graphics')
-        on = ' '.join(self.ask(f'click {display} 0 0'))
-        off = ' '.join(self.ask(f'click {display} 9999 0'))
+        def heard(*asks):
+            # What the pointer did is said by a program of its own, which can take a moment longer.
+            return ' '.join(line for ask in (*asks, 'rest') for line in self.ask(ask))
+        on, off = heard(f'click {display} 0 0'), heard(f'click {display} 9999 0')
         # With two displays, where they lie isn't known, and a click could land on the other.
         clicks = 1 if lit == 1 else 0
         self.check((on + off).count('BTN_LEFT, 1') == clicks, 'a click was made that should not be, or not made')
-        # The person there may have moved the pointer since, so a click in the same place puts it there again.
-        self.ask(f'click {display} 100 100')
-        time.sleep(0.5)
-        again = ' '.join(self.ask(f'click {display} 100 100') + self.ask('text pointer'))
-        placed = again.rsplit('BTN_LEFT, 1', 1)[0].rsplit('BTN_LEFT, 0', 1)[-1]
-        self.check(not clicks or 'ABS_X' in placed and 'ABS_Y' in placed, 'a second click was made wherever it was')
         self.check('NOT DONE' in off, 'a click past the edge was said to be made')
         self.check(('NOT DONE' in on) == (clicks == 0), 'what became of a click was not said')
+        # The person there may have moved the pointer since, so a click in the same place puts it there again.
+        heard(f'click {display} 100 100')
+        placed = heard(f'click {display} 100 100').split('BTN_LEFT, 1')[0]
+        self.check(not clicks or 'ABS_X' in placed and 'ABS_Y' in placed, 'a second click was made wherever it was')
         # Pressed there and let go of once the console is back, it doesn't stay down.
-        heard = self.ask(f'down {display} 100 100') + self.ask('console') + self.ask(f'up {display} 100 100')
-        heard = ' '.join(heard + self.ask('text pointer'))
-        self.check(not clicks or heard.rfind('BTN_LEFT, 0') > heard.rfind('BTN_LEFT, 1'), 'a button was left down')
+        both = heard(f'down {display} 100 100', 'console', f'up {display} 100 100')
+        self.check(not clicks or both.rfind('BTN_LEFT, 0') > both.rfind('BTN_LEFT, 1'), 'a button was left down')
 
     def select(self, display):
         """Checks that text on the console is selected where it is, and pasted."""
@@ -353,13 +356,22 @@ class Machine:
         told = [' '.join(self.ask(f'paste {display} 0 0')) for _ in range(4)]
         self.check("isn't reading" in told[-1], f'it was told {told[-1]!r} of what no program read')
         self.check(time.monotonic() - began < 15, 'a program that did not read held it up')
+        # Nor does it where another program's paste waits before ours, which can't be ended then.
+        self.ask('pasting')
+        began = time.monotonic()
+        self.ask(f'paste {display} 0 0')
+        told = ' '.join(self.ask(f'paste {display} 0 0'))
+        self.check('pasted before' in told, f'it was told {told!r} of a paste behind another')
+        self.check(time.monotonic() - began < 15, 'a paste behind another held it up')
         self.ask('heard')
         # It reads what there is first: a console that is full takes no keys.
-        time.sleep(2)
-        said = self.ask('text enough', 'DONE text')
-        time.sleep(1)
-        said += self.ask('words')
-        self.check(any(line.startswith('TYPED') and 'enough' in line for line in said), 'nothing could be typed after that')
+        patience = time.monotonic() + 60
+        typed = False
+        while not typed and time.monotonic() < patience:
+            said = self.ask('text enough', 'DONE text') + self.ask('rest')
+            typed = any(line.startswith('TYPED') and 'enough' in line for line in said)
+        self.check(typed, 'nothing could be typed after that')
+        self.ask('words')
 
     def size(self):
         """How large the first display is."""
@@ -399,7 +411,7 @@ class Machine:
                 display = self.first()
                 self.ask(f'unplug {display}')
                 ended = self.ask(f'gone {display}', 'ENDED')[-1]
-                self.check(ended.startswith('ENDED Some'), f'unplugged, its picture did not end: {ended}')
+                self.check(ended == 'ENDED Some(Gone)', f'unplugged, its picture did not end: {ended}')
                 self.see('unplugged', self.kind.displays - 1)
             self.ask('stop')
         except Exception as error:
@@ -407,6 +419,12 @@ class Machine:
         finally:
             self.machine.kill()
             self.over.cancel()
+
+
+def run(name, folder, built):
+    machine = Machine(name, folder, *built)
+    machine.run()
+    return machine
 
 
 def main():
@@ -421,13 +439,10 @@ def main():
         folder = os.path.abspath(asked.keep) if asked.keep else temporary
         os.makedirs(folder, exist_ok=True)
         built = image(temporary)
-        machines = [Machine(name, folder, *built) for name in asked.machines or MACHINES]
         began = time.monotonic()
-        running = [threading.Thread(target=machine.run) for machine in machines]
-        for one in running:
-            one.start()
-        for one in running:
-            one.join()
+        # More at once than there are processors would keep each other waiting.
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            machines = list(pool.map(lambda name: run(name, folder, built), asked.machines or MACHINES))
     for machine in machines:
         print(f'{"FAILED" if machine.failed else "ok":7}{machine.name}')
         for what in machine.failed:

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use contracts_behaviors::testing::{idle, sides_as, within};
 use contracts_behaviors::typed::{Given, Next, stock};
-use portal_remote::remote::{self, control, displays, input, layout, picture};
+use portal_remote::remote::{self, control, displays, input, picture};
 use portal_remote::{Button, Connection, Input, NotSent, Point, Unarrived, shown};
 
 use crate::support::{Computer, OFF, image, is, key, let_in, ready, until};
@@ -64,7 +64,6 @@ async fn hostile_viewer_leaves_no_button_down() {
                 stock::list([press(1), press(OFF)], input::Sending::Done)
             },
         }),
-        layout: layout::Viewer::<()>::new(),
         picture: picture::Viewer::new(picture::ViewerSources {
             context: Given::<()>::new(),
             drawn: |_, _| stock::once(async { picture::Drawn::Next }),

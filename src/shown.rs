@@ -2,13 +2,14 @@
 //! The computer shown. `design/session.md` holds the rules this side keeps.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::remote::{self, control, displays, input, layout, picture};
+use crate::remote::{self, control, displays, input, picture};
 use crate::{
-    Button, Capture, Connection, Display, Held, Image, Input, Layout, NotDone, Point, System, cut,
-    reason,
+    Button, Capture, Connection, Display, Held, Image, Input, NoPicture, NotDone, Point, System,
+    cut, reason,
 };
 use contracts_behaviors::Failed;
 use contracts_behaviors::typed::{Answer, Source, stock};
@@ -122,16 +123,24 @@ async fn let_in(mut standing: Standings) -> Result<(), String> {
     }
 }
 
+/// Why something wasn't done for the viewer.
+enum Not<E> {
+    /// The viewer isn't let in, and why.
+    LetIn(String),
+    /// It is, and it failed.
+    Done(E),
+}
+
 /// What `doing` comes to, once the viewer is let in, unless the sharing stops first.
-async fn while_let_in<T>(
+async fn while_let_in<T, E>(
     standing: &Standings,
-    doing: impl Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    let_in(standing.clone()).await?;
+    doing: impl Future<Output = Result<T, E>>,
+) -> Result<T, Not<E>> {
+    let_in(standing.clone()).await.map_err(Not::LetIn)?;
     tokio::select! {
         biased;
-        why = stopped(standing.clone()) => Err(why),
-        done = doing => done,
+        why = stopped(standing.clone()) => Err(Not::LetIn(why)),
+        done = doing => done.map_err(Not::Done),
     }
 }
 
@@ -155,7 +164,6 @@ pub fn shown<Y: System>(
         control: controls(&keys),
         displays: lists(&system, &standing),
         input: takes(&keys),
-        layout: lays(&system, &standing),
         picture: draws(&system, &standing),
     };
     let sharing = Sharing {
@@ -166,7 +174,7 @@ pub fn shown<Y: System>(
 }
 
 /// The bindings [`shown`] gives, for a system that reads its displays through `C`.
-pub type ShownBindings<C> = remote::shown::Bindings<Grip, (), Option<Arc<Grip>>, (), Showing<C>>;
+pub type ShownBindings<C> = remote::shown::Bindings<Grip, (), Option<Arc<Grip>>, Showing<C>>;
 
 /// Tells the viewer the displays, and each change to them.
 struct Lister {
@@ -219,7 +227,7 @@ impl Source<displays::Looking> for Lister {
     fn next(&mut self) -> Answer<'_, displays::Looking> {
         Box::pin(async move {
             let standing = self.standing.clone();
-            let next = while_let_in(&standing, async {
+            let next = while_let_in::<_, Infallible>(&standing, async {
                 if self.queued.is_empty() {
                     // A computer that no longer says what changes has nothing more to tell.
                     if self.told && self.displays.changed().await.is_err() {
@@ -232,7 +240,7 @@ impl Source<displays::Looking> for Lister {
             Ok(match next.await {
                 Ok(message) => message,
                 Err(_) if leaving(&standing) => displays::Looking::Leaving,
-                Err(reason) => remote::Gone { reason }.into(),
+                Err(Not::LetIn(reason)) => remote::Stopped { reason }.into(),
             })
         })
     }
@@ -243,22 +251,26 @@ pub struct Showing<C>(Arc<tokio::sync::Mutex<Option<Reader<C>>>>);
 
 fn draws<Y: System>(system: &Arc<Y>, standing: &Standings) -> picture::Shown<Showing<Y::Capture>> {
     let (system, opening, drawing) = (system.clone(), standing.clone(), standing.clone());
+    let open = Arc::new(watch::Sender::new(BTreeSet::new()));
     picture::Shown::new(picture::ShownSources {
         context: |_| Showing(Arc::default()),
         opening: move |showing: Arc<Showing<Y::Capture>>, show: remote::Show| {
             let (system, standing) = (system.clone(), opening.clone());
+            let open = open.clone();
             stock::once(async move {
                 let opened = while_let_in(&standing, async {
+                    let one = One::of(&open, &show.display).await;
                     let mut capture = system.open(&show.display).await?;
                     let first = capture.next().await?;
-                    Ok((capture, first))
+                    Ok((one, capture, first))
                 });
                 match opened.await {
-                    Ok((capture, first)) => {
+                    Ok((one, capture, first)) => {
                         let (width, height) = (first.width(), first.height());
                         let (open, closed) = watch::channel(());
                         *showing.0.lock().await = Some(Reader {
                             _open: open,
+                            _one: one,
                             capture,
                             read: Some(Arc::new(first)),
                             sent: None,
@@ -268,10 +280,12 @@ fn draws<Y: System>(system: &Arc<Y>, standing: &Standings) -> picture::Shown<Sho
                         remote::Sized { width, height }.into()
                     }
                     Err(_) if leaving(&standing) => picture::Opening::Leaving,
-                    Err(why) => remote::Refused {
-                        reason: reason(&why),
+                    Err(Not::LetIn(reason)) => remote::Stopped { reason }.into(),
+                    Err(Not::Done(NoPicture::Gone)) => picture::Opening::Gone,
+                    Err(Not::Done(NoPicture::Unreadable(why))) => {
+                        let reason = reason(&why);
+                        remote::Unreadable { reason }.into()
                     }
-                    .into(),
                 }
             })
         },
@@ -280,6 +294,34 @@ fn draws<Y: System>(system: &Arc<Y>, standing: &Standings) -> picture::Shown<Sho
             showing,
         },
     })
+}
+
+/// A display being read. There is one of each at a time, since each keeps a picture: another waits until it is dropped,
+/// as where the viewer asks again before it is known to have let go.
+struct One {
+    open: Arc<watch::Sender<BTreeSet<String>>>,
+    display: String,
+}
+
+impl One {
+    async fn of(open: &Arc<watch::Sender<BTreeSet<String>>>, display: &str) -> Self {
+        let mut others = open.subscribe();
+        loop {
+            if open.send_if_modified(|open| open.insert(display.to_owned())) {
+                return Self {
+                    open: open.clone(),
+                    display: display.to_owned(),
+                };
+            }
+            let _ = others.wait_for(|open| !open.contains(display)).await;
+        }
+    }
+}
+
+impl Drop for One {
+    fn drop(&mut self) {
+        self.open.send_modify(|open| _ = open.remove(&self.display));
+    }
 }
 
 /// Stops reading a display once the sharing stops, though the viewer may not be asking for it, or be
@@ -305,6 +347,7 @@ fn close_once_stopped<C: Capture>(
 struct Reader<C> {
     /// Dropped with it, which is how others know it is closed.
     _open: watch::Sender<()>,
+    _one: One,
     capture: C,
     /// What was read and is not queued yet.
     read: Option<Arc<Image>>,
@@ -315,7 +358,7 @@ struct Reader<C> {
 impl<C: Capture> Reader<C> {
     /// The next message, once there is one: the display is read until it differs from what was sent. Dropped
     /// part-way, it loses nothing.
-    async fn next(&mut self) -> Result<picture::Drawing, String> {
+    async fn next(&mut self) -> Result<picture::Drawing, NoPicture> {
         while self.queued.is_empty() {
             let now = match &self.read {
                 Some(read) => read.clone(),
@@ -346,7 +389,7 @@ impl<C: Capture> Reader<C> {
             });
             let tiles = tiles
                 .await
-                .map_err(|_| "the picture could not be sent".to_owned())?;
+                .map_err(|_| NoPicture::Unreadable("it could not be sent".to_owned()))?;
             drop(waiting);
             self.read = None;
             if tiles.is_empty() {
@@ -377,69 +420,37 @@ impl<C: Capture> Source<picture::Drawing> for Drawer<C> {
             let next = while_let_in(&self.standing, async {
                 match &mut *self.showing.0.lock().await {
                     Some(reader) => reader.next().await,
-                    None => Err("the display is no longer read".to_owned()),
+                    None => Err(NoPicture::Gone),
                 }
             });
             Ok(match next.await {
                 Ok(message) => message,
                 Err(_) if leaving(&self.standing) => picture::Drawing::Leaving,
-                Err(why) => remote::Gone {
-                    reason: reason(&why),
+                Err(Not::LetIn(reason)) => remote::Stopped { reason }.into(),
+                Err(Not::Done(NoPicture::Gone)) => picture::Drawing::Gone,
+                Err(Not::Done(NoPicture::Unreadable(why))) => {
+                    let reason = reason(&why);
+                    remote::Unreadable { reason }.into()
                 }
-                .into(),
             })
         })
     }
 }
 
-fn lays<Y: System>(system: &Arc<Y>, standing: &Standings) -> layout::Shown<()> {
-    let (system, standing) = (system.clone(), standing.clone());
-    layout::Shown::new(layout::ShownSources {
-        context: |_| (),
-        laying: move |_, asked: layout::LayingFrom| {
-            let (system, standing) = (system.clone(), standing.clone());
-            stock::once(async move {
-                let laid = while_let_in(&standing, async {
-                    match asked {
-                        layout::LayingFrom::Ask(ask) => system
-                            .layout(&ask.display)
-                            .await
-                            .ok_or_else(|| "this display's layout is certain".to_owned()),
-                        layout::LayingFrom::Correct(to) => {
-                            let layout = Layout {
-                                width: to.width,
-                                height: to.height,
-                                stride: to.stride,
-                                format: to.format,
-                            };
-                            system.correct(&to.display, layout.clone()).await?;
-                            Ok(layout)
-                        }
-                    }
-                });
-                match laid.await {
-                    Ok(layout) => remote::Laid {
-                        width: layout.width,
-                        height: layout.height,
-                        stride: layout.stride,
-                        format: cut(&layout.format, 32),
-                    }
-                    .into(),
-                    Err(why) => remote::Refused {
-                        reason: reason(&why),
-                    }
-                    .into(),
-                }
-            })
-        },
-    })
+/// Why no more inputs are done.
+#[derive(Clone, Debug)]
+enum Over {
+    /// The viewer was stopped.
+    Stopped(String),
+    /// Something else, after which it can ask again.
+    Broken(String),
 }
 
 /// The viewer's use of the computer, from one `Control` until it stops.
 pub struct Grip {
     number: u64,
     /// Why nothing more is done, as soon as that is so. What is held is released after it.
-    over: watch::Sender<Option<String>>,
+    over: watch::Sender<Option<Over>>,
     progress: watch::Sender<Progress>,
 }
 
@@ -450,26 +461,31 @@ struct Progress {
     /// Those of them that were not done and are still to be told, by their place, and why.
     skipped: VecDeque<(u64, String)>,
     /// Why no more are, once every key and button is released.
-    stopped: Option<String>,
+    over: Option<Over>,
 }
 
 impl Grip {
     /// Does nothing more for the viewer, for the first reason given.
-    fn end(&self, why: &str) {
+    fn end(&self, why: Over) {
         self.over.send_if_modified(|over| {
             let first = over.is_none();
             if first {
-                *over = Some(reason(why));
+                *over = Some(why);
             }
             first
         });
     }
 
+    fn broke(&self, why: &str) {
+        self.end(Over::Broken(reason(why)));
+    }
+
     /// Why it is over, once it is.
-    async fn over(&self) -> String {
+    async fn over(&self) -> Over {
         let mut over = self.over.subscribe();
         let why = over.wait_for(Option::is_some).await;
-        why.ok().and_then(|why| why.clone()).unwrap_or_default()
+        let why = why.ok().and_then(|why| why.clone());
+        why.expect("it is kept as long as this, and was waited for")
     }
 }
 
@@ -479,7 +495,7 @@ struct Unfinished<'a>(&'a Grip, bool);
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
         if !self.1 {
-            self.0.end("an input failed on the computer");
+            self.0.broke("an input failed on the computer");
         }
     }
 }
@@ -520,17 +536,19 @@ impl<Y: System> Keys<Y> {
         tokio::spawn(async move {
             let why = tokio::select! {
                 biased;
-                why = stopped(keys.standing.clone()) => why,
+                why = stopped(keys.standing.clone()) => Over::Stopped(why),
                 why = grip.over() => why,
-                () = keys.connection.broken_since(losses) => "the connection was lost".to_owned(),
+                () = keys.connection.broken_since(losses) => {
+                    Over::Broken("the connection was lost".to_owned())
+                }
             };
-            grip.end(&why);
+            grip.end(why);
             keys.release().await;
             keys.grip.send_replace(None);
             grip.progress
-                .send_modify(|progress| progress.stopped = grip.over.borrow().clone());
+                .send_modify(|progress| progress.over = grip.over.borrow().clone());
         });
-        let_in(self.standing.clone()).await
+        Ok(())
     }
 
     /// Does one input, unless its grip is over or the viewer has been stopped. Either cuts it short.
@@ -546,7 +564,7 @@ impl<Y: System> Keys<Y> {
         }
         let mut unfinished = Unfinished(grip, false);
         let done = match input {
-            Err(why) => Err(NotDone::This(why.to_owned())),
+            Err(why) => Ok(Err(why.to_owned())),
             Ok(input) => {
                 let (at, holds) = (input.at().cloned(), input.holds());
                 // Noted as held before it is pressed, and let go once it is released: one cut short is
@@ -560,16 +578,20 @@ impl<Y: System> Keys<Y> {
                 }
                 let done = tokio::select! {
                     biased;
-                    why = stopped(self.standing.clone()) => Err(NotDone::All(why)),
-                    why = grip.over() => Err(NotDone::All(why)),
-                    done = self.system.act(input) => done,
+                    why = stopped(self.standing.clone()) => Err(Over::Stopped(why)),
+                    why = grip.over() => Err(why),
+                    done = self.system.act(input) => match done {
+                        Ok(()) => Ok(Ok(())),
+                        Err(NotDone::This(why)) => Ok(Err(why)),
+                        Err(NotDone::All(why)) => Err(Over::Broken(reason(&why))),
+                    },
                 };
                 match (&done, holds) {
-                    (Ok(()), Some((held, false))) => {
+                    (Ok(Ok(())), Some((held, false))) => {
                         holding.held.remove(&held);
                     }
                     // What was down before a press that was not done still is.
-                    (Err(NotDone::This(_)), Some((_, true))) => {
+                    (Ok(Err(_)), Some((_, true))) => {
                         if let Some(held) = newly {
                             holding.held.remove(&held);
                         }
@@ -577,7 +599,7 @@ impl<Y: System> Keys<Y> {
                     }
                     _ => {}
                 }
-                if done.is_ok() && at.is_some() {
+                if matches!(done, Ok(Ok(()))) && at.is_some() {
                     holding.at = at;
                 }
                 done
@@ -585,12 +607,12 @@ impl<Y: System> Keys<Y> {
         };
         unfinished.1 = true;
         match done {
-            Ok(()) => grip.progress.send_modify(|progress| progress.taken += 1),
-            Err(NotDone::This(why)) => grip.progress.send_modify(|progress| {
+            Ok(Ok(())) => grip.progress.send_modify(|progress| progress.taken += 1),
+            Ok(Err(why)) => grip.progress.send_modify(|progress| {
                 progress.taken += 1;
                 progress.skipped.push_back((progress.taken, reason(&why)));
             }),
-            Err(NotDone::All(why)) => grip.end(&why),
+            Err(why) => grip.end(why),
         }
     }
 
@@ -622,7 +644,8 @@ fn controls<Y: System>(keys: &Arc<Keys<Y>>) -> control::Shown<Grip> {
                 let begun = while_let_in(&keys.standing, keys.begin(&grip));
                 match begun.await {
                     Ok(()) => remote::Taking.into(),
-                    Err(reason) => remote::Refused { reason }.into(),
+                    Err(Not::LetIn(reason)) => remote::Stopped { reason }.into(),
+                    Err(Not::Done(reason)) => remote::Broken { reason }.into(),
                 }
             })
         },
@@ -633,7 +656,7 @@ fn controls<Y: System>(keys: &Arc<Keys<Y>>) -> control::Shown<Grip> {
         },
     })
     .on_end(|grip, _| {
-        grip.end("the viewer stopped");
+        grip.broke("the viewer stopped");
         async {}
     })
 }
@@ -651,9 +674,7 @@ impl Source<control::Controlling> for Teller {
             let told = self.told;
             let now = self
                 .progress
-                .wait_for(|now| {
-                    now.taken > told || !now.skipped.is_empty() || now.stopped.is_some()
-                })
+                .wait_for(|now| now.taken > told || !now.skipped.is_empty() || now.over.is_some())
                 .await
                 .map_err(|_| Failed::default())?
                 .clone();
@@ -668,8 +689,10 @@ impl Source<control::Controlling> for Teller {
                 self.told = now.taken;
                 return Ok(remote::Took { through: now.taken }.into());
             }
-            let reason = now.stopped.unwrap_or_default();
-            Ok(remote::Stopped { reason }.into())
+            Ok(match now.over.expect("waited for") {
+                Over::Stopped(reason) => remote::Stopped { reason }.into(),
+                Over::Broken(reason) => remote::Broken { reason }.into(),
+            })
         })
     }
 }
@@ -722,7 +745,7 @@ fn takes<Y: System>(keys: &Arc<Keys<Y>>) -> input::Shown<Option<Arc<Grip>>> {
     })
     .on_end(|grip, _| {
         if let Some(grip) = &*grip {
-            grip.end("the viewer stopped");
+            grip.broke("the viewer stopped");
         }
         async {}
     })

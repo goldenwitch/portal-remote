@@ -18,36 +18,21 @@ pub enum Format {
 }
 
 impl Format {
-    /// Each, by its name and DRM's four letters for it. One with alpha is read as the one without.
-    const ALL: [(Self, &str, [&[u8; 4]; 2]); 8] = [
-        (Self::Xrgb8888, "xrgb8888", [b"XR24", b"AR24"]),
-        (Self::Xbgr8888, "xbgr8888", [b"XB24", b"AB24"]),
-        (Self::Rgb888, "rgb888", [b"RG24", b"RG24"]),
-        (Self::Bgr888, "bgr888", [b"BG24", b"BG24"]),
-        (Self::Rgb565, "rgb565", [b"RG16", b"RG16"]),
-        (Self::Bgr565, "bgr565", [b"BG16", b"BG16"]),
-        (Self::Xrgb2101010, "xrgb2101010", [b"XR30", b"AR30"]),
-        (Self::Xbgr2101010, "xbgr2101010", [b"XB30", b"AB30"]),
+    /// Each, by DRM's four letters for it. One with alpha is read as the one without.
+    const ALL: [(Self, [&[u8; 4]; 2]); 8] = [
+        (Self::Xrgb8888, [b"XR24", b"AR24"]),
+        (Self::Xbgr8888, [b"XB24", b"AB24"]),
+        (Self::Rgb888, [b"RG24", b"RG24"]),
+        (Self::Bgr888, [b"BG24", b"BG24"]),
+        (Self::Rgb565, [b"RG16", b"RG16"]),
+        (Self::Bgr565, [b"BG16", b"BG16"]),
+        (Self::Xrgb2101010, [b"XR30", b"AR30"]),
+        (Self::Xbgr2101010, [b"XB30", b"AB30"]),
     ];
 
-    pub fn named(name: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|format| format.1 == name)
-            .map(|format| format.0)
-    }
-
     pub fn of_letters(letters: [u8; 4]) -> Option<Self> {
-        let found = Self::ALL.iter().find(|format| format.2.contains(&&letters));
+        let found = Self::ALL.iter().find(|format| format.1.contains(&&letters));
         found.map(|format| format.0)
-    }
-
-    pub fn name(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|format| format.0 == self)
-            .expect("each is there")
-            .1
     }
 
     /// The bytes a pixel takes.
@@ -143,29 +128,27 @@ mod tests {
     #[test]
     fn a_color_is_the_same_in_every_format() {
         let orange = [
-            ("xrgb8888", vec![0, 128, 255, 9]),
-            ("xbgr8888", vec![255, 128, 0, 9]),
-            ("rgb888", vec![0, 128, 255]),
-            ("bgr888", vec![255, 128, 0]),
-            ("rgb565", 0xfc00_u16.to_le_bytes().to_vec()),
-            ("bgr565", 0x041f_u16.to_le_bytes().to_vec()),
+            (Format::Xrgb8888, vec![0, 128, 255, 9]),
+            (Format::Xbgr8888, vec![255, 128, 0, 9]),
+            (Format::Rgb888, vec![0, 128, 255]),
+            (Format::Bgr888, vec![255, 128, 0]),
+            (Format::Rgb565, 0xfc00_u16.to_le_bytes().to_vec()),
+            (Format::Bgr565, 0x041f_u16.to_le_bytes().to_vec()),
             (
-                "xrgb2101010",
+                Format::Xrgb2101010,
                 ((1023u32 << 20) | (512 << 10)).to_le_bytes().to_vec(),
             ),
             (
-                "xbgr2101010",
+                Format::Xbgr2101010,
                 ((512u32 << 10) | 1023).to_le_bytes().to_vec(),
             ),
         ];
         assert_eq!(orange.len(), Format::ALL.len());
-        for (name, bytes) in orange {
-            let format = Format::named(name).expect("a format");
-            assert_eq!(format.name(), name);
+        for (format, bytes) in orange {
             let [red, green, blue] = format.colors(&bytes);
             assert!(
                 red == 255 && (128..=130).contains(&green) && blue == 0,
-                "{name}"
+                "{format:?}"
             );
         }
     }

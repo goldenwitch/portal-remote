@@ -29,9 +29,9 @@ pub use image::Image;
 use input::Held;
 pub use input::{Button, Input, Point};
 pub use shown::{Sharing, ShownBindings, shown};
-pub use system::{Capture, Display, Layout, NotDone, System};
+pub use system::{Capture, Display, NoPicture, NotDone, System};
 pub use viewer::{
-    Arrival, Displays, Latest, NotSent, NotTaken, Picture, Presence, Unarrived, Viewer,
+    Arrival, Displays, Ended, Latest, NotSent, NotTaken, Picture, Presence, Unarrived, Viewer,
     ViewerBindings, ViewerInput, ViewerKinds,
 };
 
@@ -45,4 +45,14 @@ fn cut(text: &str, most: usize) -> String {
 /// A reason, as `remote.contract` carries it.
 fn reason(text: &str) -> String {
     cut(text, 1024)
+}
+
+/// Text from the other computer, for an application to show: without what would change a terminal, or the order that
+/// the text around it is read in.
+fn plain(text: &str) -> String {
+    let changes = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    text.replace(changes, "\u{fffd}")
 }

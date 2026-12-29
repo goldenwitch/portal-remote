@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use contracts_behaviors::testing::{idle, within};
 use portal_remote::{
-    Button, Display, Input, Layout, NotSent, NotTaken, Point, Presence, Unarrived, Viewer,
+    Button, Display, Ended, Input, NotSent, NotTaken, Point, Presence, Unarrived, Viewer,
 };
 
 use crate::support::{Computer, display, image, is, key, let_in, ready, session, until};
@@ -40,14 +40,12 @@ async fn a_viewer_that_is_refused_is_told_why() {
     // What was stopped stays so for the session.
     shared.sharing.allow();
     let refused = within(viewer.ready()).await.err();
-    assert_eq!(refused, Some(NotTaken::Refused("not now".to_owned())));
+    assert_eq!(refused, Some(NotTaken::Stopped("not now".to_owned())));
     let mut picture = viewer.picture("main");
     let latest = until(&mut picture, |latest| latest.ended.is_some()).await;
-    assert_eq!(latest.ended.as_deref(), Some("not now"));
-    assert_eq!(
-        viewer.displays().borrow().refused.as_deref(),
-        Some("not now")
-    );
+    let stopped = Some(Ended::Stopped("not now".to_owned()));
+    assert_eq!(latest.ended, stopped);
+    assert_eq!(viewer.displays().borrow().ended, stopped);
     assert_eq!(computer.opened.load(Ordering::SeqCst), 0);
 }
 
@@ -71,13 +69,17 @@ async fn stopping_takes_effect_at_the_computer_shown_whatever_the_viewer_does() 
     shared.mend();
 
     let latest = until(&mut picture, |latest| latest.ended.is_some()).await;
-    assert_eq!(latest.ended.as_deref(), Some("that's enough"));
+    let why = "that's enough".to_owned();
+    assert_eq!(latest.ended, Some(Ended::Stopped(why.clone())));
     assert!(!latest.current);
     assert_eq!(latest.image.as_deref(), Some(&image(100, 70, 1)));
     let late = within(late.arrived()).await;
-    assert_eq!(late, Err(Unarrived::Stopped("that's enough".to_owned())));
+    assert_eq!(
+        late,
+        Err(Unarrived::NotTaken(NotTaken::Stopped(why.clone())))
+    );
     let refused = viewer.send(key(5, true)).err();
-    assert_eq!(refused, Some(NotSent::Stopped("that's enough".to_owned())));
+    assert_eq!(refused, Some(NotSent::NotTaken(NotTaken::Stopped(why))));
     assert_eq!(computer.done(), []);
 }
 
@@ -123,7 +125,7 @@ async fn a_picture_is_exact_as_the_display_changes_and_changes_size() {
     }
     computer.unplug("main");
     let latest = until(&mut picture, |latest| latest.ended.is_some()).await;
-    assert_eq!(latest.ended.as_deref(), Some("the display was unplugged"));
+    assert_eq!(latest.ended, Some(Ended::Gone));
     // Plugged in again, it can be asked for again.
     computer.show("main", image(100, 70, 4));
     let mut again = viewer.picture("main");
@@ -207,27 +209,6 @@ async fn of_moves_that_wait_the_last_is_done() {
     assert_eq!(done.last(), Some(&to(999)));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_layout_is_told_and_corrected() {
-    let (viewer, computer, _shared) = let_in().await;
-    let certain = within(viewer.layout("main")).await;
-    assert!(matches!(certain, Err(NotTaken::Refused(_))), "{certain:?}");
-    let right = Layout {
-        width: 100,
-        height: 70,
-        stride: 512,
-        format: "xrgb8888".to_owned(),
-    };
-    let corrected = within(viewer.correct("main", right.clone())).await;
-    assert_eq!(corrected, Ok(right.clone()));
-    assert_eq!(*computer.layout.lock().unwrap(), Some(right.clone()));
-    assert_eq!(within(viewer.layout("main")).await, Ok(right.clone()));
-    let wrong = Layout { stride: 1, ..right };
-    let refused = within(viewer.correct("main", wrong)).await;
-    let why = "a row is longer than its stride".to_owned();
-    assert_eq!(refused, Err(NotTaken::Refused(why)));
-}
-
 /// With everything open, a side that leaves lets the session finish.
 async fn leaving(leave: impl FnOnce(&Viewer<crate::support::Line>, &crate::support::Shared)) {
     let (viewer, computer, shared) = let_in().await;
@@ -279,7 +260,9 @@ async fn an_input_that_fails_badly_ends_the_control_and_releases_what_is_held() 
     ready(&viewer).await;
     viewer.send(key(0xe1, true)).expect("sent");
     let failed = viewer.send(Input::Text("crash".to_owned())).expect("sent");
-    assert!(within(failed.arrived()).await.is_err());
+    let failed = within(failed.arrived()).await;
+    let broken = matches!(failed, Err(Unarrived::NotTaken(NotTaken::Broken(_))));
+    assert!(broken, "{failed:?}");
     assert_eq!(computer.done(), [key(0xe1, true), key(0xe1, false)]);
     ready(&viewer).await;
     let pressed = viewer.send(key(4, true)).expect("sent");
@@ -308,22 +291,7 @@ async fn a_picture_that_cannot_be_asked_for_says_so() {
     let (viewer, _computer, _shared) = let_in().await;
     let mut picture = viewer.picture(&"x".repeat(257));
     let latest = until(&mut picture, |latest| latest.ended.is_some()).await;
-    let why = latest.ended.expect("it says so");
-    assert!(why.starts_with("it could not be asked"), "{why}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_waiting_layout_question_does_not_hold_the_session_open() {
-    let (viewer, computer) = (Viewer::new(), Computer::new());
-    let shared = session(&viewer, &computer).await;
-    let (answer, ()) = tokio::join!(viewer.layout("main"), async {
-        idle().await;
-        viewer.leave();
-    });
-    assert_eq!(answer, Err(NotTaken::Apart));
-    shared.viewing.close();
-    shared.showing.close();
-    within(shared.showing.finished()).await;
+    assert!(matches!(latest.ended, Some(Ended::Misunderstood(_))));
 }
 
 #[tokio::test(start_paused = true)]
@@ -394,8 +362,7 @@ async fn a_display_too_many_says_so() {
     for picture in &mut pictures {
         until(picture, |latest| latest.current).await;
     }
-    let ended = last.latest().ended.expect("it says so");
-    assert!(ended.contains("16"), "{ended}");
+    assert_eq!(last.latest().ended, Some(Ended::TooMany));
     // One that is shown already can be shown again.
     let mut again = viewer.picture(&names[0]);
     until(&mut again, |latest| latest.current).await;
@@ -435,4 +402,28 @@ async fn the_session_can_finish_once_the_sharing_was_stopped() {
     shared.viewing.close();
     shared.showing.close();
     within(shared.viewing.finished()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_display_there_is_none_of_and_one_that_cannot_be_read_are_told_apart() {
+    let (viewer, computer, _shared) = let_in().await;
+    let mut none = viewer.picture("none");
+    let latest = until(&mut none, |latest| latest.ended.is_some()).await;
+    assert_eq!(latest.ended, Some(Ended::Gone));
+    let why = "it is laid out in a way of its own".to_owned();
+    *computer.unreadable.lock().unwrap() = Some(why.clone());
+    let mut unreadable = viewer.picture("main");
+    let latest = until(&mut unreadable, |latest| latest.ended.is_some()).await;
+    assert_eq!(latest.ended, Some(Ended::Unreadable(why)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_sent_too_early_is_refused_as_that() {
+    let (viewer, computer) = (Viewer::new(), Computer::new());
+    let send = |viewer: &Viewer<_>| viewer.send(key(4, true)).err();
+    assert_eq!(send(&viewer), Some(NotSent::NotTaken(NotTaken::Apart)));
+    assert_eq!(within(viewer.ready()).await, Err(NotTaken::Apart));
+    let _shared = session(&viewer, &computer).await;
+    idle().await;
+    assert_eq!(send(&viewer), Some(NotSent::NotTaken(NotTaken::Waiting)));
 }

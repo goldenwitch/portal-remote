@@ -48,7 +48,58 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
+
+  bench:
+    name: Linux on virtual machines
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Ubuntu's kernel is taken out of its packages, and not installed: that would bring all of its firmware,
+      # and make the runner's own start again.
+      - name: Install the machines
+        # Ubuntu's mirror can take minutes over what usually takes seconds.
+        timeout-minutes: 15
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt="sudo -E apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20"
+          $apt update
+          $apt install -y --no-install-recommends \
+              qemu-system-x86 ovmf busybox-static cpio zstd musl-tools
+          kernel=$(apt-cache depends linux-image-generic | sed -n 's/.*Depends: linux-image-\([0-9].*\)/\1/p')
+          mkdir kernel && cd kernel
+          apt-get download "linux-image-$kernel" "linux-modules-$kernel" "linux-modules-extra-$kernel"
+          for package in *.deb; do dpkg -x "$package" .; done
+          sudo cp -r "lib/modules/$kernel" /lib/modules/
+          sudo depmod "$kernel"
+          sudo install -m 644 "boot/vmlinuz-$kernel" /boot/
+          # Running machines at the computer's own speed is root's.
+          sudo chmod 666 /dev/kvm
+
+      # What each machine's monitor shows is what the viewer sees, and what is typed and clicked arrives.
+      - name: Bench
+        run: bench/linux.py --keep machines
+
+      - name: Keep what the machines showed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: machines
+          path: |
+            machines
+            !machines/*/qmp

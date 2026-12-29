@@ -36,8 +36,7 @@ stop me.
 ## Bring a computer back
 
 A computer won't start, or won't behave. It's running Portal Rescue, not a system of its own, and after
-starting it there I work from my own computer. Its display may be larger than mine, or its picture may
-reach me skewed or in the wrong colors. Some computers have several displays, and some have none.
+starting it there I work from my own computer. Its display may be larger than mine. Some computers have several displays, and some have none.
 
 *It worked when*
 
@@ -47,7 +46,6 @@ reach me skewed or in the wrong colors. Some computers have several displays, an
   back to using my own computer.
 - I could enlarge the picture to read small text. Once the display stopped changing, my picture of it was
   exact.
-- If the picture was skewed or its colors were wrong, I could correct it from my computer.
 - If I couldn't see a display, I was told why: the computer has none, or it has one that can't be shown.
 
 ## Keep going on a poor connection
