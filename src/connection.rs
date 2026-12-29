@@ -74,11 +74,6 @@ impl Connection {
         self.0.borrow().0
     }
 
-    /// How many times it has been lost.
-    pub(crate) fn losses(&self) -> u64 {
-        self.0.borrow().1
-    }
-
     /// Whether it has been up since it had been lost `losses` times.
     pub(crate) fn unbroken_since(&self, losses: u64) -> bool {
         *self.0.borrow() == (Link::Up, losses)

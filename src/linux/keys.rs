@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! Which of Linux's keys a USB usage is, and which keys type a character.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 
-/// Linux's key for each usage of USB's keyboard page from `0x04`, letter A, to `0x73`, F24; 0 where it has
-/// none.
+/// Linux's key for each usage of USB's keyboard page from `0x04`, letter A, to `0x73`, F24.
 const FROM_A: [u16; 112] = [
     30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45,
     21, 44, // A to Z
@@ -26,51 +25,111 @@ const HELD: [u16; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
 const SHIFT: u16 = 42;
 const ALT_GR: u16 = 100;
 
+/// From `0x74`: what some keyboards have beside the others, such as Open, Copy and the volume keys.
+const FROM_EXECUTE: [u16; 14] = [
+    134, 138, 130, 132, 128, 129, 131, 137, 133, 135, 136, 113, 115, 114,
+];
+
+/// The keys that keyboards of some languages have and others don't, by usage: the comma of a Brazilian keypad,
+/// the key beside right Shift on Brazilian and Japanese keyboards, and those by the space bar of Japanese and
+/// Korean ones.
+const INTERNATIONAL: [(usize, u16); 12] = [
+    (0x85, 121),
+    (0x87, 89),
+    (0x88, 93),
+    (0x89, 124),
+    (0x8a, 92),
+    (0x8b, 94),
+    (0x8c, 95),
+    (0x90, 122),
+    (0x91, 123),
+    (0x92, 90),
+    (0x93, 91),
+    (0x94, 85),
+];
+
 /// Linux's key for a usage of USB's keyboard page.
 pub fn key(usage: u64) -> Option<u16> {
     let usage = usize::try_from(usage).ok()?;
-    let key = match usage {
-        0x04..=0x73 => FROM_A[usage - 0x04],
-        0xe0..=0xe7 => HELD[usage - 0xe0],
-        _ => return None,
-    };
-    (key != 0).then_some(key)
+    match usage {
+        0x04..=0x73 => Some(FROM_A[usage - 0x04]),
+        0x74..=0x81 => Some(FROM_EXECUTE[usage - 0x74]),
+        0xe0..=0xe7 => Some(HELD[usage - 0xe0]),
+        _ => {
+            let found = INTERNATIONAL.iter().find(|key| key.0 == usage);
+            found.map(|key| key.1)
+        }
+    }
 }
 
 /// Every key there is.
 pub fn all() -> impl Iterator<Item = u16> {
-    FROM_A.into_iter().chain(HELD)
+    let international = INTERNATIONAL.iter().map(|key| key.1);
+    let named = FROM_A.into_iter().chain(FROM_EXECUTE).chain(HELD);
+    named.chain(international)
 }
 
-/// The keys that type each character: those held, and the one pressed.
-pub type Typed = HashMap<char, (Vec<u16>, u16)>;
+/// Whether a key changes what others do while it is held: Control, Shift, Alt or Super.
+pub fn changes_others(key: u16) -> bool {
+    HELD.contains(&key)
+}
+
+/// The keys that type a character.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Typing {
+    /// Those held while it is pressed.
+    pub held: Vec<u16>,
+    pub key: u16,
+}
 
 /// How the console's keyboard layout types each character that takes one key, alone or with Shift or AltGr.
-pub fn layout() -> Typed {
-    let mut typed = Typed::from([('\n', (vec![], 28)), ('\t', (vec![], 15))]);
+/// Asked for as text is typed, since both the layout and Caps Lock can change.
+pub fn layout() -> HashMap<char, Typing> {
+    let typing = |held, key| Typing { held, key };
+    let mut typed = HashMap::from([('\n', typing(vec![], 28)), ('\t', typing(vec![], 15))]);
     let Ok(console) = File::open("/dev/tty0") else {
         return typed;
     };
-    let held = [vec![], vec![SHIFT], vec![ALT_GR], vec![SHIFT, ALT_GR]];
-    for (table, held) in (0..).zip(held) {
-        for pressed in 1..128u8 {
-            if let Some(character) = character(&console, table, pressed)
-                // Only keys the keyboard has.
-                && all().any(|key| key == u16::from(pressed))
-            {
-                typed
-                    .entry(character)
-                    .or_insert_with(|| (held.clone(), pressed.into()));
+    let locked = caps_lock(&console);
+    let keys: BTreeSet<u16> = all().collect();
+    for table in [0, 1, 2, 3u8] {
+        for key in 1..128u8 {
+            if !keys.contains(&key.into()) {
+                continue;
             }
+            let Some((character, is_letter)) = character(&console, table, key) else {
+                continue;
+            };
+            // Caps Lock does to a letter what Shift does, so with it on, Shift is the other way round.
+            let shifted = (table & 1 != 0) != (is_letter && locked);
+            let shift = shifted.then_some(SHIFT);
+            let alt_gr = (table & 2 != 0).then_some(ALT_GR);
+            typed
+                .entry(character)
+                .or_insert_with(|| typing(shift.into_iter().chain(alt_gr).collect(), key.into()));
         }
     }
     typed
 }
 
-/// The character a key types on the console, with what `table` stands for held: 1 is Shift and 2 AltGr.
-fn character(console: &File, table: u8, key: u8) -> Option<char> {
+/// Whether Caps Lock is on, on the console.
+fn caps_lock(console: &File) -> bool {
+    /// `KDGKBLED`, and `K_CAPSLOCK` in what it gives, from the kernel's `linux/kd.h`.
+    const GET_LOCKS: libc::Ioctl = 0x4b64;
+    const CAPS_LOCK: u8 = 4;
+    let mut locks = 0u8;
+    // SAFETY: the kernel writes one byte where it is told to, which outlives the call.
+    #[allow(unsafe_code)]
+    let asked = unsafe { libc::ioctl(console.as_raw_fd(), GET_LOCKS, &raw mut locks) };
+    asked == 0 && locks & CAPS_LOCK != 0
+}
+
+/// The character a key types on the console, with what `table` stands for held, 1 being Shift and 2 AltGr; and
+/// whether it is a letter, which Caps Lock changes.
+fn character(console: &File, table: u8, key: u8) -> Option<(char, bool)> {
     /// `KDGKBENT` and what it fills in, from the kernel's `linux/kd.h`.
     const GET_ENTRY: libc::Ioctl = 0x4b46;
+    const LETTER: u16 = 11;
     #[repr(C)]
     struct Entry {
         table: u8,
@@ -89,15 +148,16 @@ fn character(console: &File, table: u8, key: u8) -> Option<char> {
     if asked != 0 {
         return None;
     }
-    let character = match entry.value >> 8 {
-        // A Latin-1 character, or a letter, which Caps Lock changes too.
-        0 | 11 => char::from(entry.value.to_le_bytes()[0]),
+    let kind = entry.value >> 8;
+    let character = match kind {
+        // A Latin-1 character.
+        0 | LETTER => char::from(entry.value.to_le_bytes()[0]),
         // Another kind of key, such as an arrow.
         1..=0xe => return None,
         // Any other Unicode character, which the kernel gives with these bits turned over.
         _ => char::from_u32(u32::from(entry.value ^ 0xf000))?,
     };
-    (!character.is_control()).then_some(character)
+    (!character.is_control()).then_some((character, kind == LETTER))
 }
 
 #[cfg(test)]
@@ -122,13 +182,16 @@ mod tests {
             ("keypad .", 0x63, 83),
             ("F13", 0x68, 183),
             ("F24", 0x73, 194),
+            ("volume down", 0x81, 114),
+            ("/ on a Brazilian keyboard", 0x87, 89),
+            ("the yen sign on a Japanese one", 0x89, 124),
             ("left Control", 0xe0, 29),
             ("right Super", 0xe7, 126),
         ];
         for (name, usage, linux) in keys {
             assert_eq!(key(usage), Some(linux), "{name}");
         }
-        for none in [0, 3, 0x74, 0xdf, 0xe8, u64::MAX] {
+        for none in [0, 3, 0x82, 0x86, 0xdf, 0xe8, u64::MAX] {
             assert_eq!(key(none), None);
         }
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! A keyboard and a pointer made for this computer, which it takes for ones that are plugged in.
 
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use evdev::uinput::VirtualDevice;
@@ -10,7 +11,8 @@ use evdev::{
 };
 
 use super::keys;
-use crate::{Button, Display, Input, Point};
+use super::kms::Found;
+use crate::{Button, Input, NotDone, Point};
 
 /// How long after each key of a text the next is pressed, so that the console's reader keeps up.
 const BETWEEN: Duration = Duration::from_millis(2);
@@ -24,6 +26,8 @@ const NOTCH: i64 = 120;
 pub struct Hands {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
+    /// The keys that are down.
+    held: BTreeSet<u16>,
     /// How far the wheel has turned that does not make a notch yet, across and along.
     turned: [i64; 2],
 }
@@ -64,60 +68,94 @@ impl Hands {
             Ok(Self {
                 keyboard,
                 pointer,
+                held: BTreeSet::new(),
                 turned: [0; 2],
             })
         };
         make().map_err(|error| format!("this computer takes no keyboard: {error}"))
     }
 
-    pub async fn act(&mut self, input: Input, displays: &[Display]) -> Result<(), String> {
-        let failed = |error: std::io::Error| format!("this computer takes no more input: {error}");
+    /// Does an input. `aim` is how the pointer is put on the display that the input is on, if it is on one, or
+    /// why it can't be.
+    pub async fn act(
+        &mut self,
+        input: Input,
+        aim: Option<Result<Aim, String>>,
+    ) -> Result<(), NotDone> {
+        let place = |at: &Point| {
+            let aim = aim
+                .clone()
+                .unwrap_or_else(|| Err("it is on no display".to_owned()));
+            aim.and_then(|aim| aim.at(at.x, at.y))
+                .map_err(NotDone::This)
+        };
         match input {
             Input::Key { code, down } => {
-                if let Some(key) = keys::key(code) {
-                    self.keyboard.emit(&[press(key, down)]).map_err(failed)?;
+                let key = known(code)?;
+                self.keyboard.emit(&[press(key, down)]).map_err(gone)?;
+                if down {
+                    self.held.insert(key);
+                } else {
+                    self.held.remove(&key);
                 }
             }
-            Input::Tap { code } => {
-                if let Some(key) = keys::key(code) {
-                    self.tap(&[], key).map_err(failed)?;
-                }
-            }
-            Input::Text(text) => {
-                // Asked for each time, since the computer's user can change it.
-                let layout = keys::layout();
-                for character in text.chars() {
-                    if let Some((held, key)) = layout.get(&character) {
-                        // Pressed and let go with nothing awaited between, so that none is left down where
-                        // the text is cut short.
-                        self.tap(held, *key).map_err(failed)?;
-                        tokio::time::sleep(BETWEEN).await;
-                    }
-                }
-            }
-            Input::Move(at) => {
-                if let Some(place) = place(&at, displays) {
-                    self.pointer.emit(&place).map_err(failed)?;
-                }
-            }
+            Input::Tap { code } => self.tap(&[], known(code)?).map_err(gone)?,
+            Input::Text(text) => self.type_text(&text).await?,
+            Input::Move(at) => self.pointer.emit(&place(&at)?).map_err(gone)?,
             Input::Button { at, button, down } => {
-                // A button that is let go is let go wherever it is.
-                let place = place(&at, displays);
-                if place.is_some() || !down {
-                    let pressed = press(code(button).code(), down);
-                    let events: Vec<_> = place.into_iter().flatten().chain([pressed]).collect();
-                    self.pointer.emit(&events).map_err(failed)?;
-                }
+                let place = match place(&at) {
+                    Ok(place) => Some(place),
+                    Err(why) if down => return Err(why),
+                    // A button that is let go is let go wherever it is.
+                    Err(_) => None,
+                };
+                let pressed = press(code(button).code(), down);
+                let events: Vec<_> = place.into_iter().flatten().chain([pressed]).collect();
+                self.pointer.emit(&events).map_err(gone)?;
             }
             Input::Scroll { at, across, along } => {
-                if let Some(place) = place(&at, displays) {
-                    let events: Vec<_> =
-                        place.into_iter().chain(self.turn(across, along)).collect();
-                    self.pointer.emit(&events).map_err(failed)?;
-                }
+                let place = place(&at)?.into_iter();
+                let events: Vec<_> = place.chain(self.turn(across, along)).collect();
+                self.pointer.emit(&events).map_err(gone)?;
             }
         }
         Ok(())
+    }
+
+    /// Types `text`, or none of it where the keyboard can't type all of it: a command with a character left out
+    /// is another command.
+    async fn type_text(&mut self, text: &str) -> Result<(), NotDone> {
+        let layout = keys::layout();
+        let keys: Result<Vec<_>, _> = text
+            .chars()
+            .map(|character| layout.get(&character).ok_or(character))
+            .collect();
+        let keys = keys.map_err(|character| {
+            NotDone::This(format!(
+                "this computer's keyboard layout has no key for {character:?}, so none of the text was typed"
+            ))
+        })?;
+        // Keys that change others are let go meanwhile, so that the text comes out as it is. Where it is cut
+        // short they stay so, which is what the viewer's being stopped would do to them next.
+        let held = self.held.iter().copied();
+        let held: Vec<_> = held.filter(|key| keys::changes_others(*key)).collect();
+        self.all(&held, false)?;
+        for typing in keys {
+            // Pressed and let go with nothing awaited between, so that none is left down where the text is cut
+            // short.
+            self.tap(&typing.held, typing.key).map_err(gone)?;
+            tokio::time::sleep(BETWEEN).await;
+        }
+        self.all(&held, true)
+    }
+
+    /// Presses or lets go of each of `keys`.
+    fn all(&mut self, keys: &[u16], down: bool) -> Result<(), NotDone> {
+        let events: Vec<_> = keys.iter().map(|key| press(*key, down)).collect();
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.keyboard.emit(&events).map_err(gone)
     }
 
     /// Presses a key and lets it go, with others held.
@@ -182,45 +220,153 @@ fn code(button: Button) -> KeyCode {
     }
 }
 
-/// Where a point is, as the pointer says it, or none if it is not on a display.
-fn place(at: &Point, displays: &[Display]) -> Option<[InputEvent; 2]> {
-    let display = displays.iter().find(|display| display.name == at.display)?;
-    let (width, height) = *display.size.as_ref().ok()?;
-    if at.x >= width || at.y >= height {
-        return None;
+fn known(code: u64) -> Result<u16, NotDone> {
+    keys::key(code).ok_or_else(|| NotDone::This("this computer has no such key".to_owned()))
+}
+
+fn gone(error: std::io::Error) -> NotDone {
+    NotDone::All(format!("this computer takes no more input: {error}"))
+}
+
+/// How the pointer is put on a display. There is one pointer, which goes over everything the computer shows, and
+/// a display is a part of that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aim {
+    size: (u64, u64),
+    /// Where the display starts in everything the computer shows, and how large that is.
+    at: (u64, u64),
+    whole: (u64, u64),
+}
+
+/// How to aim at each display that can be. One that is alone is everything there is. Several can be where each
+/// shows a part of one picture, as with X, which says where each is. Where each has a picture of its own, only
+/// the desktop knows how they lie, and a click might land on another.
+pub fn aims(found: &[Found]) -> HashMap<String, Aim> {
+    let shown: Vec<_> = found
+        .iter()
+        .filter_map(|found| {
+            Some((
+                &found.display.name,
+                found.display.size.clone().ok()?,
+                found.place,
+            ))
+        })
+        .collect();
+    if let [(name, size, _)] = shown.as_slice() {
+        let aim = Aim {
+            size: *size,
+            at: (0, 0),
+            whole: *size,
+        };
+        return HashMap::from([((*name).clone(), aim)]);
     }
-    // The middle of the pixel, so that it is the same one once the computer has scaled it back.
-    let part = |at: u64, of: u64| ((2 * at + 1) * FAR / (2 * of)) as i32;
-    let axis =
-        |axis: AbsoluteAxisCode, value| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value);
-    Some([
-        axis(AbsoluteAxisCode::ABS_X, part(at.x, width)),
-        axis(AbsoluteAxisCode::ABS_Y, part(at.y, height)),
-    ])
+    let pictures: BTreeSet<_> = shown
+        .iter()
+        .map(|(_, _, place)| place.map(|it| it.picture))
+        .collect();
+    if pictures.len() != 1 {
+        return HashMap::new();
+    }
+    let wide = |(across, down): (u32, u32)| (u64::from(across), u64::from(down));
+    shown
+        .into_iter()
+        .filter_map(|(name, size, place)| {
+            let place = place?;
+            let aim = Aim {
+                size,
+                at: wide(place.at),
+                whole: wide(place.whole),
+            };
+            Some((name.clone(), aim))
+        })
+        .collect()
+}
+
+impl Aim {
+    /// The pointer at a pixel of the display.
+    fn at(self, x: u64, y: u64) -> Result<[InputEvent; 2], String> {
+        if x >= self.size.0 || y >= self.size.1 {
+            return Err("it is past the display's edge".to_owned());
+        }
+        // The middle of the pixel, so that it is the same one once the computer has scaled it back.
+        let part = |at: u64, of: u64| ((2 * at + 1) * FAR / (2 * of)) as i32;
+        let axis =
+            |axis: AbsoluteAxisCode, value| InputEvent::new(EventType::ABSOLUTE.0, axis.0, value);
+        Ok([
+            axis(AbsoluteAxisCode::ABS_X, part(self.at.0 + x, self.whole.0)),
+            axis(AbsoluteAxisCode::ABS_Y, part(self.at.1 + y, self.whole.1)),
+        ])
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::kms::Place;
     use super::*;
+    use crate::Display;
+
+    fn found(name: &str, size: (u64, u64), place: Option<Place>) -> Found {
+        Found {
+            display: Display {
+                name: name.to_owned(),
+                label: String::new(),
+                size: Ok(size),
+            },
+            place,
+        }
+    }
+
+    /// The pixel of everything shown that the pointer is put on.
+    fn pixel(aim: Aim, x: u64, y: u64) -> (u64, u64) {
+        let [across, down] = aim.at(x, y).expect("on the display");
+        let back = |event: InputEvent, of: u64| event.value() as u64 * of / FAR;
+        (back(across, aim.whole.0), back(down, aim.whole.1))
+    }
 
     #[test]
     fn a_point_is_the_pixel_it_was() {
-        let displays = [Display {
-            name: "main".to_owned(),
-            label: String::new(),
-            size: Ok((3840, 2160)),
-        }];
-        let at = |x, y| Point {
-            display: "main".to_owned(),
-            x,
-            y,
-        };
+        let aims = aims(&[found("main", (3840, 2160), None)]);
         for (x, y) in [(0, 0), (1, 1), (1919, 1079), (3839, 2159)] {
-            let [across, down] = place(&at(x, y), &displays).expect("on the display");
-            let back = |event: InputEvent, of: u64| event.value() as u64 * of / FAR;
-            assert_eq!((back(across, 3840), back(down, 2160)), (x, y));
+            assert_eq!(pixel(aims["main"], x, y), (x, y));
         }
-        assert!(place(&at(3840, 0), &displays).is_none());
-        assert!(place(&at(0, 0), &[]).is_none());
+        assert!(aims["main"].at(3840, 0).is_err());
+        assert!(aims["main"].at(0, 2160).is_err());
+    }
+
+    #[test]
+    fn a_display_beside_another_is_aimed_at_where_it_is() {
+        let place = |at| {
+            Some(Place {
+                picture: (0, 40),
+                whole: (3840, 1080),
+                at,
+            })
+        };
+        let size = (1920, 1080);
+        let aims = aims(&[
+            found("left", size, place((0, 0))),
+            found("right", size, place((1920, 0))),
+        ]);
+        assert_eq!(pixel(aims["left"], 100, 100), (100, 100));
+        assert_eq!(pixel(aims["right"], 100, 100), (2020, 100));
+        assert!(aims["left"].at(1920, 0).is_err());
+    }
+
+    #[test]
+    fn displays_with_pictures_of_their_own_are_not_aimed_at() {
+        let place = |picture| {
+            Some(Place {
+                picture: (0, picture),
+                whole: (1920, 1080),
+                at: (0, 0),
+            })
+        };
+        let size = (1920, 1080);
+        let two = [found("one", size, place(1)), found("other", size, place(2))];
+        assert_eq!(aims(&two), HashMap::new());
+        assert_eq!(
+            aims(&[found("one", size, place(1)), found("fb0", size, None)]),
+            HashMap::new()
+        );
     }
 }

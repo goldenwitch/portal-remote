@@ -6,7 +6,8 @@
 //!
 //! - **KMS** (`kms.rs`) reads what a graphics driver is showing, whichever program drew it, with its layout.
 //!   A computer that started by UEFI has a driver for this even where none knows its graphics card.
-//! - **A framebuffer device** (`fbdev.rs`) is the text console's own memory. It is read only while the
+//! - **A framebuffer device** (`fbdev.rs`) is all there is of a display whose driver has no KMS. Of one that
+//!   has, it is the text console's own memory, and is read only where the driver's can't be and while the
 //!   console is what is shown: a program that takes the display over draws elsewhere, and the device goes on
 //!   giving the console that no one sees.
 
@@ -18,13 +19,16 @@ mod uinput;
 
 use std::collections::HashMap;
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::{Capture, Display, Image, Input, Layout, System};
+use crate::{Capture, Display, Image, Input, Layout, NotDone, System};
+use kms::NotRead;
 use pixels::Raw;
+use uinput::Aim;
 
 /// How long after a display is found unchanged it is read again: the kernel doesn't say when it changes.
 const AGAIN: Duration = Duration::from_millis(50);
@@ -32,18 +36,13 @@ const AGAIN: Duration = Duration::from_millis(50);
 /// How often the displays are looked for.
 const LOOK: Duration = Duration::from_secs(1);
 
-/// A way to read a display. It is asked for each picture afresh, since the program that draws the display,
-/// and where, can change between them.
-trait Reads: Send + Sync {
-    /// The display as it is now.
-    fn read(&self) -> Result<Raw, String>;
-}
+/// How many times in a row a display is found to show nothing before the viewer is shown that. A desktop that
+/// is starting shows nothing for a moment.
+const MOMENT: u32 = 20;
 
 /// The displays, keyboard and pointer of this computer.
 pub struct Linux {
-    displays: Arc<watch::Sender<Vec<Display>>>,
-    /// The layouts a person has corrected, by the display's name.
-    corrected: Arc<Mutex<HashMap<String, Layout>>>,
+    screens: Arc<Screens>,
     hands: tokio::sync::Mutex<uinput::Hands>,
 }
 
@@ -54,205 +53,271 @@ impl Linux {
     ///
     /// Why no keyboard can be made for it, as where the program isn't root's.
     pub fn new() -> Result<Self, String> {
-        let displays = Arc::new(watch::Sender::new(find()));
-        let looking = Arc::downgrade(&displays);
+        let screens = Arc::new(Screens::default());
+        screens.look();
+        let looking = Arc::downgrade(&screens);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(LOOK).await;
-                let Ok(now) = tokio::task::spawn_blocking(find).await else {
+                let Some(screens) = looking.upgrade() else {
                     return;
                 };
-                let Some(displays) = looking.upgrade() else {
+                if tokio::task::spawn_blocking(move || screens.look())
+                    .await
+                    .is_err()
+                {
                     return;
-                };
-                displays.send_if_modified(|before| {
-                    let changed = *before != now;
-                    *before = now;
-                    changed
-                });
+                }
             }
         });
         Ok(Self {
-            displays,
-            corrected: Arc::default(),
+            screens,
             hands: tokio::sync::Mutex::new(uinput::Hands::new()?),
         })
     }
 }
 
-/// The displays there are, each once.
-fn find() -> Vec<Display> {
-    let cards = kms::cards();
-    let mut displays: Vec<_> = cards.iter().flat_map(kms::Card::displays).collect();
-    // A framebuffer device of a card's is the same display again.
-    displays.extend(
-        fbdev::devices()
-            .iter()
-            .filter(|fb| !fb.is_of_a_card())
-            .map(fbdev::Device::display),
-    );
-    if displays.is_empty() && has_graphics_card() {
-        displays.push(Display {
-            name: "graphics".to_owned(),
-            label: "The graphics card".to_owned(),
-            size: Err("no driver on this computer works with its graphics card".to_owned()),
+/// The computer's displays.
+#[derive(Default)]
+struct Screens {
+    cards: kms::Cards,
+    displays: watch::Sender<Vec<Display>>,
+    /// How the pointer is put on each display that it can be, by the display's name.
+    aims: Mutex<HashMap<String, Aim>>,
+    /// The layouts a person has corrected, by the display's name.
+    corrected: Mutex<HashMap<String, Layout>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("nothing panics holding it")
+}
+
+impl Screens {
+    /// Finds the displays there are, each once.
+    fn look(&self) {
+        let mut found = Vec::new();
+        // The hardware that something shows displays of.
+        let mut hardware = Vec::new();
+        for card in self.cards.all() {
+            hardware.extend(card.hardware.clone());
+            let displays = card.displays();
+            if !displays.is_empty() {
+                let something = displays.iter().any(|found| found.display.size.is_ok());
+                if self.cards.is_back(&card, something) {
+                    fbdev::draw_console();
+                }
+            }
+            found.extend(displays);
+        }
+        let mut others = Vec::new();
+        for device in fbdev::devices() {
+            hardware.extend(device.hardware().map(Path::to_owned));
+            // One of a card's is the card's display again.
+            if !device.is_of_a_card() {
+                others.push(device.display(locked(&self.corrected).get(device.name())));
+            }
+        }
+        others.extend(without_a_driver(&hardware));
+        found.extend(others.into_iter().map(|display| kms::Found {
+            display,
+            place: None,
+        }));
+        *locked(&self.aims) = uinput::aims(&found);
+        let now: Vec<_> = found.into_iter().map(|found| found.display).collect();
+        self.displays.send_if_modified(|before| {
+            let changed = *before != now;
+            *before = now;
+            changed
         });
     }
-    displays
+
+    /// What `display` shows, by the first way that can read it.
+    fn read(&self, display: &str) -> Result<Raw, NotRead> {
+        if let Some(card) = self.cards.all().iter().find(|card| card.has(display)) {
+            return card.read(display).or_else(|not| match &not {
+                // The console is on the card's only display, whose memory can't be read.
+                NotRead::Unreadable { alone: true, .. } if fbdev::console_is_shown() => {
+                    let hardware = card.hardware.as_deref();
+                    let console = fbdev::devices().into_iter().find(|fb| fb.is_of(hardware));
+                    console.and_then(|fb| fb.read(None).ok()).ok_or(not)
+                }
+                _ => Err(not),
+            });
+        }
+        let device = own_device(display).ok_or(NotRead::Unplugged)?;
+        let corrected = locked(&self.corrected).get(display).cloned();
+        let read = device.read(corrected.as_ref());
+        read.map_err(|why| NotRead::Unreadable { why, alone: true })
+    }
 }
 
-/// Whether there is a graphics card that no driver has taken, among the devices on the PCI bus.
-fn has_graphics_card() -> bool {
-    let devices = fs::read_dir("/sys/bus/pci/devices")
+/// The framebuffer device that is all there is of `display`.
+fn own_device(display: &str) -> Option<fbdev::Device> {
+    let mut devices = fbdev::devices().into_iter();
+    devices.find(|fb| !fb.is_of_a_card() && fb.name() == display)
+}
+
+/// The graphics cards on the PCI bus that no driver works with, as displays that can't be shown. `working` is the
+/// hardware that something shows displays of.
+fn without_a_driver(working: &[PathBuf]) -> Vec<Display> {
+    // What the firmware set up is shown by a driver for that alone, whose hardware is on no bus or is said to be
+    // part of the card. It is on the card that the computer started on.
+    let by_firmware = working
+        .iter()
+        .any(|hardware| !hardware.starts_with("/sys/devices/pci"));
+    let entries = fs::read_dir("/sys/bus/pci/devices");
+    let mut cards: Vec<_> = entries
         .into_iter()
         .flatten()
-        .flatten();
-    devices.map(|device| device.path()).any(|device| {
-        // Class 3 is the display controllers.
-        let class = fs::read_to_string(device.join("class")).unwrap_or_default();
-        class.starts_with("0x03") && !device.join("drm").is_dir()
-    })
-}
-
-/// The way to read `display`.
-fn way(
-    display: &str,
-    corrected: &Arc<Mutex<HashMap<String, Layout>>>,
-) -> Result<Box<dyn Reads>, String> {
-    if let Some(screen) = kms::cards()
-        .into_iter()
-        .find_map(|card| card.screen(display))
-    {
-        return Ok(Box::new(Either {
-            console: fbdev::devices()
-                .into_iter()
-                .find(|fb| fb.is_of(screen.card())),
-            screen,
-        }));
-    }
-    match fbdev::devices().into_iter().find(|fb| fb.name() == display) {
-        Some(device) => Ok(Box::new(Corrected {
-            device,
-            corrected: corrected.clone(),
-        })),
-        None => Err(format!("there is no display {display}")),
-    }
-}
-
-/// A card's display, or its console where the card's own memory can't be read.
-struct Either {
-    screen: kms::Screen,
-    console: Option<fbdev::Device>,
-}
-
-impl Reads for Either {
-    fn read(&self) -> Result<Raw, String> {
-        self.screen.read().or_else(|why| match &self.console {
-            Some(console) if self.screen.is_alone() => console.read(None).map_err(|_| why),
-            _ => Err(why),
+        .flatten()
+        .filter_map(|entry| fs::canonicalize(entry.path()).ok())
+        .filter(|card| {
+            let says = |what: &str| fs::read_to_string(card.join(what)).unwrap_or_default();
+            // Class 3 is the display controllers, and 3.2 those with nothing to plug a display in to.
+            let class = says("class");
+            class.starts_with("0x03")
+                && !class.starts_with("0x0302")
+                && !working.iter().any(|hardware| hardware.starts_with(card))
+                && !(by_firmware && says("boot_vga").trim() == "1")
         })
-    }
+        .collect();
+    cards.sort();
+    cards.iter().map(|card| hidden(card)).collect()
 }
 
-/// A framebuffer device, read as it says, or as a person has corrected it.
-struct Corrected {
-    device: fbdev::Device,
-    corrected: Arc<Mutex<HashMap<String, Layout>>>,
-}
-
-impl Reads for Corrected {
-    fn read(&self) -> Result<Raw, String> {
-        let layout = self
-            .corrected
-            .lock()
-            .expect("unpoisoned")
-            .get(self.device.name())
-            .cloned();
-        self.device.read(layout.as_ref())
+fn hidden(card: &Path) -> Display {
+    let at = card.file_name().unwrap_or_default().to_string_lossy();
+    Display {
+        name: format!("graphics-{at}"),
+        label: "A graphics card".to_owned(),
+        size: Err("no driver on this computer works with this graphics card".to_owned()),
     }
 }
 
 /// Runs what waits for the kernel away from the session's tasks.
 async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     let done = tokio::task::spawn_blocking(work).await;
-    done.map_err(|_| "the display could not be read".to_owned())?
+    done.map_err(|_| "the display could not be read".to_owned())
 }
 
 impl System for Linux {
     type Capture = Reading;
 
     fn displays(&self) -> watch::Receiver<Vec<Display>> {
-        self.displays.subscribe()
+        self.screens.displays.subscribe()
     }
 
     async fn open(&self, display: &str) -> Result<Reading, String> {
-        let (display, corrected) = (display.to_owned(), self.corrected.clone());
         Ok(Reading {
-            way: blocking(move || way(&display, &corrected)).await?.into(),
-            last: None,
+            screens: self.screens.clone(),
+            display: display.into(),
+            last: Last::None,
+            nothing: 0,
         })
     }
 
-    async fn act(&self, input: Input) -> Result<(), String> {
-        let displays = self.displays.borrow().clone();
-        self.hands.lock().await.act(input, &displays).await
+    async fn act(&self, input: Input) -> Result<(), NotDone> {
+        let aim = input.at().map(|at| {
+            let found = locked(&self.screens.aims).get(&at.display).copied();
+            found.ok_or_else(|| {
+                let known = self.screens.displays.borrow();
+                let shown = known
+                    .iter()
+                    .any(|it| it.name == at.display && it.size.is_ok());
+                if shown {
+                    "this computer doesn't say where its displays are beside each other".to_owned()
+                } else {
+                    format!("there is no display {}", at.display)
+                }
+            })
+        });
+        self.hands.lock().await.act(input, aim).await
     }
 
     async fn layout(&self, display: &str) -> Option<Layout> {
-        if let Some(layout) = self.corrected.lock().expect("unpoisoned").get(display) {
-            return Some(layout.clone());
-        }
-        let devices = fbdev::devices();
-        let device = devices
-            .iter()
-            .find(|fb| !fb.is_of_a_card() && fb.name() == display)?;
-        device.layout()
+        let corrected = locked(&self.screens.corrected).get(display).cloned();
+        corrected.or_else(|| own_device(display)?.layout())
     }
 
     async fn correct(&self, display: &str, layout: Layout) -> Result<(), String> {
-        let devices = fbdev::devices();
-        let device = devices
-            .iter()
-            .find(|fb| !fb.is_of_a_card() && fb.name() == display)
-            .ok_or("this display's layout is certain")?;
+        let device = own_device(display).ok_or("this display's layout is certain")?;
         device.fits(&layout)?;
-        self.corrected
-            .lock()
-            .expect("unpoisoned")
-            .insert(display.to_owned(), layout);
-        Ok(())
+        locked(&self.screens.corrected).insert(display.to_owned(), layout);
+        // Its size may have changed, by which the pointer is put on it.
+        let screens = self.screens.clone();
+        blocking(move || screens.look()).await
     }
 }
 
 /// A display being read.
 pub struct Reading {
-    way: Arc<dyn Reads>,
-    /// What it last gave, as it was read.
-    last: Option<Arc<Raw>>,
+    screens: Arc<Screens>,
+    display: Arc<str>,
+    last: Last,
+    /// How many times in a row it has been found to show nothing.
+    nothing: u32,
+}
+
+/// What a display last gave.
+#[derive(Clone)]
+enum Last {
+    None,
+    /// As it was read.
+    Shown(Arc<Raw>),
+    /// Black, since nothing was shown on it.
+    Nothing,
 }
 
 impl Capture for Reading {
     async fn next(&mut self) -> Result<Image, String> {
-        let mut again = self.last.is_some();
+        let mut again = !matches!(self.last, Last::None);
         loop {
             if again {
                 tokio::time::sleep(AGAIN).await;
             }
             again = true;
-            let (way, last) = (self.way.clone(), self.last.clone());
+            let (screens, display) = (self.screens.clone(), self.display.clone());
+            let last = self.last.clone();
             let read = blocking(move || {
-                let now = way.read()?;
-                if last.is_some_and(|last| *last == now) {
+                let now = screens.read(&display)?;
+                if matches!(last, Last::Shown(last) if *last == now) {
                     return Ok(None);
                 }
-                let image = now.image()?;
+                let image = now.image();
                 Ok(Some((Arc::new(now), image)))
             });
-            if let Some((now, image)) = read.await? {
-                self.last = Some(now);
-                return Ok(image);
+            match read.await? {
+                Ok(now) => {
+                    self.nothing = 0;
+                    if let Some((now, image)) = now {
+                        let image = image?;
+                        self.last = Last::Shown(now);
+                        return Ok(image);
+                    }
+                }
+                Err(NotRead::Nothing) => {
+                    self.nothing += 1;
+                    let (width, height) = match &self.last {
+                        // There is no picture of it to keep.
+                        Last::None if self.nothing >= MOMENT => {
+                            return Err("the computer shows nothing on this display".to_owned());
+                        }
+                        Last::Shown(last) if self.nothing >= MOMENT => {
+                            (last.width as u64, last.height as u64)
+                        }
+                        _ => continue,
+                    };
+                    self.last = Last::Nothing;
+                    if let Some(black) = Image::black(width, height) {
+                        return Ok(black);
+                    }
+                }
+                Err(NotRead::Unplugged) => {
+                    return Err(format!("there is no display {}", self.display));
+                }
+                Err(NotRead::Unreadable { why, .. }) => return Err(why),
             }
         }
     }

@@ -26,26 +26,28 @@ opening = shown:Refused(reason text 1024) / shown:Leaving / shown:Sized(width u6
 drawing = shown:Tile(x u64, y u64, data bytes 32768) drawing / shown:Drawn drawn
         / shown:Sized(width u64, height u64) drawing / shown:Gone(reason text 1024) / shown:Leaving
 drawn = viewer:Next drawing
-limit picture 8
+limit picture 16
 cancel picture viewer 256
 
 # Using the computer. Taking says that the shown side does the inputs that are sent with this number, Took
-# how many of them it has done in all, and Stopped that it does no more.
+# how many of them it has done with in all, and Stopped that it does no more. Skipped says that one of them,
+# by its place among them from 1, was not done at all, and why. It comes before the Took that counts it.
 kind control = viewer:Control(number u64) deciding
 deciding = shown:Refused(reason text 1024) / shown:Taking controlling
-controlling = shown:Took(through u64) controlling / shown:Stopped(reason text 1024)
+controlling = shown:Took(through u64) controlling / shown:Skipped(place u64, reason text 1024) controlling
+            / shown:Stopped(reason text 1024)
 limit control 1
 cancel control viewer 256
 
 # The inputs of the control with this number: each message but Begin and Done is one. A Key is the one in
 # that place on a keyboard, whatever is printed on it, by its usage on the keyboard page of USB's HID usage
-# tables, and one past 0xE7 does nothing. Text is what was typed, whatever keyboard either computer has,
+# tables. Text is what was typed, whatever keyboard either computer has and whatever keys are held,
 # with a line feed for Enter and a tab for Tab. Buttons are 0 left, 1 right, 2 middle, 3 back and 4
-# forward, and any other does nothing. Scroll is in 120ths of a wheel's notch, as 64-bit two's complement:
+# forward. Scroll is in 120ths of a wheel's notch, as 64-bit two's complement:
 # across is positive to the right, and along is positive downwards.
 kind input = viewer:Begin(number u64) sending
 sending = viewer:Key(code u64, down bool) sending
-        / viewer:Text(text text 4096) sending
+        / viewer:Text(text text 65536) sending
         / viewer:Move(display text 256, x u64, y u64) sending
         / viewer:Button(display text 256, x u64, y u64, button u64, down bool) sending
         / viewer:Scroll(display text 256, x u64, y u64, across u64, along u64) sending

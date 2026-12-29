@@ -42,16 +42,6 @@ impl Format {
         found.map(|format| format.0)
     }
 
-    /// The one framebuffer devices use for `bits` a pixel.
-    pub fn of_bits(bits: usize) -> Option<Self> {
-        match bits {
-            32 => Some(Self::Xrgb8888),
-            24 => Some(Self::Rgb888),
-            16 => Some(Self::Rgb565),
-            _ => None,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         Self::ALL
             .iter()

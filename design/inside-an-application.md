@@ -79,7 +79,8 @@ viewer.leave();                      // before closing the side
 A picture a user keeps is shown again in the next session, once the viewer is let in. Hands end when the connection
 is lost, and the user asks for them again.
 
-A person and a script can use the computer at the same time, each with hands of their own from `viewer.hands()`.
+A person and a script can use the computer at the same time, each with hands of their own from `viewer.hands()`. What each sends tells it
+whether the computer did it, and if not, why.
 
 ## With a page
 

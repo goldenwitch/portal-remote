@@ -32,7 +32,7 @@ async fn keys_are_released_and_what_was_sent_meanwhile_is_never_done() {
     assert_eq!(late, Some(NotSent::Stopped(LOST.to_owned())));
     assert_eq!(
         within(blind.arrived()).await,
-        Err(Unarrived(LOST.to_owned()))
+        Err(Unarrived::Stopped(LOST.to_owned()))
     );
 
     shared.mend();
@@ -198,4 +198,19 @@ async fn a_picture_goes_on_after_a_session_that_was_lost() {
 #[tokio::test(start_paused = true)]
 async fn a_picture_goes_on_after_the_computer_leaves_to_restart() {
     restarting(|shared| shared.sharing.leave("Restarting.")).await;
+}
+
+/// The viewer can be heard before this side's Portal has said that the connection is back.
+#[tokio::test(start_paused = true)]
+async fn hands_asked_for_as_the_connection_comes_back_are_had() {
+    let (viewer, computer, shared) = let_in().await;
+    shared.shown_notices();
+    let (hands, ()) = tokio::join!(viewer.hands(), async {
+        idle().await;
+        shared.mend();
+    });
+    let hands = hands.expect("let in");
+    let pressed = hands.send(key(4, true)).expect("sent");
+    within(pressed.arrived()).await.expect("arrived");
+    assert_eq!(computer.done(), [key(4, true)]);
 }

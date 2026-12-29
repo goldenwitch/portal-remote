@@ -51,6 +51,13 @@ impl Image {
         })
     }
 
+    /// A black image, or none for a size [`Image::new`] does not take.
+    #[must_use]
+    pub fn black(width: u64, height: u64) -> Option<Self> {
+        let (_, _, length) = sizes(width, height)?;
+        Self::new(width, height, vec![0; length])
+    }
+
     /// Its width, in pixels.
     #[must_use]
     pub fn width(&self) -> u64 {

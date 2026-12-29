@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use crate::remote::{self, control, displays, input, layout, picture};
 use crate::{
-    Button, Capture, Connection, Display, Held, Image, Input, Layout, Point, System, cut, reason,
+    Button, Capture, Connection, Display, Held, Image, Input, Layout, NotDone, Point, System, cut,
+    reason,
 };
 use contracts_behaviors::Failed;
 use contracts_behaviors::typed::{Answer, Source, stock};
@@ -15,6 +16,9 @@ use tokio::sync::watch;
 
 /// The last usage of a key on USB's keyboard page.
 const LAST_KEY: u64 = 0xe7;
+
+/// How many inputs that were not done wait to be told, before the next is done.
+const UNTOLD: usize = 64;
 
 /// Whether the person at the computer, or whoever answers for it, lets the viewer in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,6 +450,8 @@ pub struct Grip {
 struct Progress {
     /// How many inputs have been taken.
     taken: u64,
+    /// Those of them that were not done and are still to be told, by their place, and why.
+    skipped: VecDeque<(u64, String)>,
     /// Why no more are, once every key and button is released.
     stopped: Option<String>,
 }
@@ -506,11 +512,13 @@ impl<Y: System> Hands<Y> {
         // One the viewer has cancelled may still be releasing what it held.
         let mut before = self.grip.subscribe();
         let _ = before.wait_for(Option::is_none).await;
+        // The viewer can be heard before this side has been told that the connection is back.
+        let losses = self.connection.up().await;
+        let losses = losses.ok_or_else(|| "the session is over".to_owned())?;
         {
             let _holding = self.holding.lock().await;
             self.grip.send_replace(Some(grip.clone()));
         }
-        let losses = self.connection.losses();
         let (hands, grip) = (self.clone(), grip.clone());
         tokio::spawn(async move {
             let why = tokio::select! {
@@ -529,15 +537,20 @@ impl<Y: System> Hands<Y> {
     }
 
     /// Does one input, unless its grip is over or the viewer has been stopped. Either cuts it short.
-    async fn take(&self, grip: &Grip, input: Option<Input>) {
+    async fn take(&self, grip: &Grip, input: Result<Input, &str>) {
+        let mut told = grip.progress.subscribe();
+        tokio::select! {
+            _ = told.wait_for(|progress| progress.skipped.len() < UNTOLD) => {}
+            _ = grip.over() => return,
+        }
         let mut holding = self.holding.lock().await;
         if grip.over.borrow().is_some() || *self.standing.borrow() != Standing::Allowed {
             return;
         }
         let mut unfinished = Unfinished(grip, false);
         let done = match input {
-            None => Ok(()),
-            Some(input) => {
+            Err(why) => Err(NotDone::This(why.to_owned())),
+            Ok(input) => {
                 if let Some(at) = input.at() {
                     holding.at = Some(at.clone());
                 }
@@ -549,12 +562,16 @@ impl<Y: System> Hands<Y> {
                 }
                 let done = tokio::select! {
                     biased;
-                    why = stopped(self.standing.clone()) => Err(why),
-                    why = grip.over() => Err(why),
+                    why = stopped(self.standing.clone()) => Err(NotDone::All(why)),
+                    why = grip.over() => Err(NotDone::All(why)),
                     done = self.system.act(input) => done,
                 };
-                if let (Ok(()), Some((held, false))) = (&done, holds) {
-                    holding.held.remove(&held);
+                // One that was not done is not held, whether it was to press or to let go.
+                match (&done, holds) {
+                    (Ok(()), Some((held, false))) | (Err(NotDone::This(_)), Some((held, true))) => {
+                        holding.held.remove(&held);
+                    }
+                    _ => {}
                 }
                 done
             }
@@ -562,7 +579,11 @@ impl<Y: System> Hands<Y> {
         unfinished.1 = true;
         match done {
             Ok(()) => grip.progress.send_modify(|progress| progress.taken += 1),
-            Err(why) => grip.end(&why),
+            Err(NotDone::This(why)) => grip.progress.send_modify(|progress| {
+                progress.taken += 1;
+                progress.skipped.push_back((progress.taken, reason(&why)));
+            }),
+            Err(NotDone::All(why)) => grip.end(&why),
         }
     }
 
@@ -590,11 +611,8 @@ fn controls<Y: System>(hands: &Arc<Hands<Y>>) -> control::Shown<Grip> {
         deciding: move |grip: Arc<Grip>, _| {
             let hands = starting.clone();
             stock::once(async move {
-                let begun = match let_in(hands.standing.clone()).await {
-                    Ok(()) => hands.begin(&grip).await,
-                    Err(why) => Err(why),
-                };
-                match begun {
+                let begun = while_let_in(&hands.standing, hands.begin(&grip));
+                match begun.await {
                     Ok(()) => remote::Taking.into(),
                     Err(reason) => remote::Refused { reason }.into(),
                 }
@@ -602,6 +620,7 @@ fn controls<Y: System>(hands: &Arc<Hands<Y>>) -> control::Shown<Grip> {
         },
         controlling: |grip: Arc<Grip>, _| Teller {
             progress: grip.progress.subscribe(),
+            grip,
             told: 0,
         },
     })
@@ -613,6 +632,7 @@ fn controls<Y: System>(hands: &Arc<Hands<Y>>) -> control::Shown<Grip> {
 
 /// Tells the viewer which of its inputs have been taken.
 struct Teller {
+    grip: Arc<Grip>,
     progress: watch::Receiver<Progress>,
     told: u64,
 }
@@ -623,11 +643,19 @@ impl Source<control::Controlling> for Teller {
             let told = self.told;
             let now = self
                 .progress
-                .wait_for(|now| now.taken > told || now.stopped.is_some())
+                .wait_for(|now| {
+                    now.taken > told || !now.skipped.is_empty() || now.stopped.is_some()
+                })
                 .await
                 .map_err(|_| Failed::default())?
                 .clone();
-            // What was taken before it stopped is told first.
+            // What was not done is told before the count that has it, and that before it stopped.
+            if let Some((place, reason)) = now.skipped.front().cloned() {
+                self.grip.progress.send_modify(|progress| {
+                    progress.skipped.pop_front();
+                });
+                return Ok(remote::Skipped { place, reason }.into());
+            }
             if now.taken > told {
                 self.told = now.taken;
                 return Ok(remote::Took { through: now.taken }.into());
@@ -643,7 +671,7 @@ fn takes<Y: System>(hands: &Arc<Hands<Y>>) -> input::Shown<Option<Arc<Grip>>> {
     let current = hands.grip.subscribe();
     let taker = move || {
         let hands = hands.clone();
-        move |grip: Arc<Option<Arc<Grip>>>, input: Option<Input>| {
+        move |grip: Arc<Option<Arc<Grip>>>, input: Result<Input, &'static str>| {
             let hands = hands.clone();
             async move {
                 if let Some(grip) = &*grip {
@@ -661,24 +689,20 @@ fn takes<Y: System>(hands: &Arc<Hands<Y>>) -> input::Shown<Option<Arc<Grip>>> {
     .in_order()
     .on_key_returning_credit(move |grip, it| {
         let (code, down) = (it.code, it.down);
-        // One past the keyboard page's last key is counted, and presses nothing.
-        key(
-            grip,
-            (code <= LAST_KEY).then_some(Input::Key { code, down }),
-        )
+        let pressed = (code <= LAST_KEY).then_some(Input::Key { code, down });
+        key(grip, pressed.ok_or("no keyboard has this key"))
     })
-    .on_text_returning_credit(move |grip, it| text(grip, Some(Input::Text(it.text))))
+    .on_text_returning_credit(move |grip, it| text(grip, Ok(Input::Text(it.text))))
     .on_move_returning_credit(move |grip, it| {
-        moved(grip, Some(Input::Move(point(it.display, it.x, it.y))))
+        moved(grip, Ok(Input::Move(point(it.display, it.x, it.y))))
     })
     .on_button_returning_credit(move |grip, it| {
-        // A button this version has no name for is counted, and presses nothing.
         let pressed = Button::numbered(it.button).map(|button| Input::Button {
             at: point(it.display, it.x, it.y),
             button,
             down: it.down,
         });
-        button(grip, pressed)
+        button(grip, pressed.ok_or("no pointer has this button"))
     })
     .on_scroll_returning_credit(move |grip, it| {
         let scrolled = Input::Scroll {
@@ -686,7 +710,7 @@ fn takes<Y: System>(hands: &Arc<Hands<Y>>) -> input::Shown<Option<Arc<Grip>>> {
             across: it.across.cast_signed(),
             along: it.along.cast_signed(),
         };
-        scroll(grip, Some(scrolled))
+        scroll(grip, Ok(scrolled))
     })
     .on_end(|grip, _| {
         if let Some(grip) = &*grip {

@@ -28,7 +28,7 @@ pub use connection::{Connection, Link};
 pub use image::Image;
 pub use input::{Button, Held, Input, Point};
 pub use shown::{Sharing, shown};
-pub use system::{Capture, Display, Layout, System};
+pub use system::{Capture, Display, Layout, NotDone, System};
 pub use viewer::{
     Arrival, Displays, Hands, Latest, NotSent, NotTaken, Picture, Presence, Unarrived, Viewer,
     ViewerBindings, ViewerInput, ViewerKinds,

@@ -2,9 +2,10 @@
 //! What `bench/linux.py` runs in a virtual machine: a viewer and the computer shown in one program, over a
 //! session in memory, with the machine's own displays and keys.
 //!
-//! It reads what to do from its input, a line each: `see <file>` writes each display's picture to
-//! `<file>-<display>.ppm` once it stops changing, `text <text>` types it and Enter, `hold <usage>` holds a key
-//! for two seconds, `click <display> <x> <y>` clicks there, and `stop` ends the sharing.
+//! It reads what to do from its input, a line each. `see <file>` writes each display's picture to
+//! `<file>-<display>.ppm` once it stops changing, keeping the picture for the next time. `gone <display>` waits
+//! for a kept picture to end. `text <text>` types it and Enter, `tap <usage>` a key, and `click <display> <x> <y>`
+//! clicks there. `press <usage>` and `release <usage>` hold a key down, as another user. `stop` ends the sharing.
 //!
 //! `bench desktop [<x> <y>]` stands in for a desktop instead: it takes over every display, and draws on each
 //! from its own memory, starting at `x`, `y` of it. `bench events` says what the pointer does.
@@ -120,6 +121,7 @@ mod desktop {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::HashMap;
     use std::io::Write;
     use std::sync::Arc;
     use std::time::Duration;
@@ -127,7 +129,9 @@ mod linux {
     use contracts_behaviors::testing::sides_as;
     use contracts_portal::memory::Memory;
     use portal_remote::linux::Linux;
-    use portal_remote::{Button, Connection, Hands, Image, Input, Point, Viewer, remote, shown};
+    use portal_remote::{
+        Button, Connection, Hands, Image, Input, Picture, Point, Viewer, remote, shown,
+    };
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::time::{Instant, sleep, timeout};
 
@@ -144,19 +148,21 @@ mod linux {
         viewer.join(viewing.kinds(), connection);
         sharing.allow();
         let hands = viewer.hands().await.expect("hands");
+        let other = viewer.hands().await.expect("another user's");
+        let mut pictures = HashMap::new();
 
         println!("READY");
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let (what, rest) = line.split_once(' ').unwrap_or((&line, ""));
             match what {
-                "see" => see(&viewer, rest).await,
+                "see" => see(&viewer, &mut pictures, rest).await,
+                "gone" => gone(&mut pictures, rest).await,
                 "text" => done(&hands, Input::Text(format!("{rest}\n"))).await,
-                "hold" => {
-                    let code = rest.parse().expect("a usage");
-                    done(&hands, Input::Key { code, down: true }).await;
-                    sleep(Duration::from_secs(2)).await;
-                    done(&hands, Input::Key { code, down: false }).await;
+                "tap" => done(&hands, Input::Tap { code: usage(rest) }).await,
+                "press" | "release" => {
+                    let (code, down) = (usage(rest), what == "press");
+                    done(&other, Input::Key { code, down }).await;
                 }
                 "click" => click(&hands, rest).await,
                 "stop" => {
@@ -169,9 +175,24 @@ mod linux {
         }
     }
 
+    fn usage(text: &str) -> u64 {
+        text.parse().expect("a usage")
+    }
+
+    /// Sends an input, and says why if it was not done.
     async fn done(hands: &Hands, input: Input) {
         let sent = hands.send(input).expect("sent");
-        sent.arrived().await.expect("arrived");
+        if let Err(why) = sent.arrived().await {
+            println!("NOT DONE {why}");
+        }
+    }
+
+    /// Waits for a picture to end, and says why it did.
+    async fn gone(pictures: &mut HashMap<String, Picture>, display: &str) {
+        let picture = pictures.get_mut(display).expect("a kept picture");
+        let ends = async { while picture.latest().ended.is_none() && picture.changed().await {} };
+        let _ = timeout(Duration::from_secs(5), ends).await;
+        println!("ENDED {:?}", picture.latest().ended);
     }
 
     async fn click(hands: &Hands, at: &str) {
@@ -189,7 +210,7 @@ mod linux {
     }
 
     /// Says the displays, and writes each one's picture.
-    async fn see(viewer: &Viewer<Memory>, file: &str) {
+    async fn see(viewer: &Viewer<Memory>, pictures: &mut HashMap<String, Picture>, file: &str) {
         // The displays are looked for once a second.
         sleep(Duration::from_millis(1500)).await;
         let displays = viewer.displays().borrow().list.clone().unwrap_or_default();
@@ -201,7 +222,10 @@ mod linux {
             if display.size.is_err() {
                 continue;
             }
-            let mut picture = viewer.picture(&display.name);
+            let name = display.name.clone();
+            let picture = pictures
+                .entry(name)
+                .or_insert_with(|| viewer.picture(&display.name));
             let asked = Instant::now();
             let first = async { while !picture.latest().current && picture.changed().await {} };
             let first = timeout(Duration::from_secs(20), first).await;

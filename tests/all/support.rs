@@ -16,8 +16,8 @@ use contracts_portal::memory::{self, Memory};
 use contracts_portal::{Ended, Session, Stream};
 use portal::NotStarted;
 use portal_remote::{
-    Capture, Connection, Display, Image, Input, Latest, Layout, Link, Picture, Sharing, System,
-    Viewer, ViewerInput, remote, shown,
+    Capture, Connection, Display, Image, Input, Latest, Layout, Link, NotDone, Picture, Sharing,
+    System, Viewer, ViewerInput, remote, shown,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -114,9 +114,12 @@ impl System for Computer {
         Ok(reading)
     }
 
-    async fn act(&self, input: Input) -> Result<(), String> {
+    async fn act(&self, input: Input) -> Result<(), NotDone> {
         if let Input::Text(text) = &input {
             assert_ne!(text, "crash", "as a test asks");
+            if text.contains('é') {
+                return Err(NotDone::This("no key for é".to_owned()));
+            }
             let typing = *self.typing.lock().unwrap();
             tokio::time::sleep(typing).await;
         }

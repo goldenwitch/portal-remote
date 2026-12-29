@@ -75,7 +75,7 @@ async fn stopping_takes_effect_at_the_computer_shown_whatever_the_viewer_does() 
     assert!(!latest.current);
     assert_eq!(latest.image.as_deref(), Some(&image(100, 70, 1)));
     let late = within(late.arrived()).await;
-    assert_eq!(late, Err(Unarrived("that's enough".to_owned())));
+    assert_eq!(late, Err(Unarrived::Stopped("that's enough".to_owned())));
     let refused = hands.send(key(5, true)).err();
     assert_eq!(refused, Some(NotSent::Stopped("that's enough".to_owned())));
     assert_eq!(computer.done(), []);
@@ -170,7 +170,7 @@ async fn inputs_are_done_in_order_and_as_they_were_sent() {
             across: -120,
             along: 40,
         },
-        Input::Text("héllo".to_owned()),
+        Input::Text("hello".to_owned()),
         key(0xe0, true),
         key(0xe0, false),
     ];
@@ -179,15 +179,12 @@ async fn inputs_are_done_in_order_and_as_they_were_sent() {
         within(arrival.arrived()).await.expect("arrived");
     }
     assert_eq!(computer.done(), sent);
-    // More than one message carries, cut between characters.
-    let long = "é".repeat(5000);
+    let long = "a".repeat(65536);
     let typed = hands.send(Input::Text(long.clone())).expect("sent");
     within(typed.arrived()).await.expect("arrived");
-    let pieces = computer.done().into_iter().map(|input| match input {
-        Input::Text(text) => text,
-        other => panic!("{other:?}"),
-    });
-    assert_eq!(pieces.collect::<String>(), long);
+    assert_eq!(computer.done(), [Input::Text(long.clone())]);
+    let too_long = hands.send(Input::Text(long + "a")).err();
+    assert_eq!(too_long, Some(NotSent::TooLong));
 }
 
 #[tokio::test(start_paused = true)]
@@ -395,4 +392,72 @@ async fn a_tap_is_a_key_pressed_and_let_go() {
     let tapped = hands.send(Input::Tap { code: 0x2a }).expect("sent");
     within(tapped.arrived()).await.expect("arrived");
     assert_eq!(computer.done(), [key(0x2a, true), key(0x2a, false)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_input_that_was_not_done_is_told_with_why_and_others_go_on() {
+    let (viewer, computer, _shared) = let_in().await;
+    let hands = within(viewer.hands()).await.expect("let in");
+    let text = |text: &str| hands.send(Input::Text(text.to_owned())).expect("sent");
+    let (one, not, other) = (text("one"), text("né"), text("other"));
+    within(one.arrived()).await.expect("arrived");
+    let why = Unarrived::NotDone("no key for é".to_owned());
+    assert_eq!(within(not.arrived()).await, Err(why));
+    within(other.arrived()).await.expect("arrived");
+    let done = ["one", "other"].map(|text| Input::Text(text.to_owned()));
+    assert_eq!(computer.done(), done);
+    // More of them than wait to be told at once.
+    let nots: Vec<_> = (0..500).map(|_| text("é")).collect();
+    for not in nots {
+        assert!(within(not.arrived()).await.is_err());
+    }
+    within(text("last").arrived()).await.expect("arrived");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_click_during_anothers_drag_is_refused() {
+    let (viewer, computer, _shared) = let_in().await;
+    let person = within(viewer.hands()).await.expect("let in");
+    let script = within(viewer.hands()).await.expect("let in");
+    let button = |down| Input::Button {
+        at: Point {
+            display: "main".to_owned(),
+            x: 1,
+            y: 1,
+        },
+        button: Button::Left,
+        down,
+    };
+    person.send(button(true)).expect("sent");
+    assert_eq!(script.send(button(true)).err(), Some(NotSent::Held));
+    let nothing = script.send(button(false)).expect("nothing to do");
+    within(nothing.arrived()).await.expect("nothing to do");
+    person.send(key(4, true)).expect("sent");
+    let tapped = script.send(Input::Tap { code: 4 }).err();
+    assert_eq!(tapped, Some(NotSent::Held));
+    person.send(button(false)).expect("sent");
+    let clicked = script.send(button(true)).expect("sent");
+    within(clicked.arrived()).await.expect("arrived");
+    let done = [button(true), key(4, true), button(false), button(true)];
+    assert_eq!(computer.done(), done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_display_too_many_says_so() {
+    let (viewer, computer, _shared) = let_in().await;
+    let names: Vec<_> = (0..17).map(|at| format!("display {at}")).collect();
+    for name in &names {
+        computer.show(name, image(10, 10, 1));
+    }
+    let mut pictures: Vec<_> = names.iter().map(|name| viewer.picture(name)).collect();
+    let mut last = pictures.pop().expect("one");
+    for picture in &mut pictures {
+        until(picture, |latest| latest.current).await;
+    }
+    let ended = last.latest().ended.expect("it says so");
+    assert!(ended.contains("16"), "{ended}");
+    // Once one is let go, there is room.
+    pictures.pop();
+    let mut last = viewer.picture(&names[16]);
+    until(&mut last, |latest| latest.current).await;
 }

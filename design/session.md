@@ -46,6 +46,7 @@ input sent just before the loss can still be done.
   reads the display after the `Next`, so that a slow connection gets fewer pictures and not older ones.
 - The viewer MUST send `Next` once its users have been given the picture before. There is then at most one picture on its way.
 - When a display changes size, the shown side MUST send `Sized` and then every tile.
+- When a display shows nothing, its picture is black. It goes on when the display shows something again.
 - When a display can't be read any more, such as one that is unplugged, the shown side MUST send `Gone`. A user who wants it again asks
   again.
 - The viewer MUST give its users only whole pictures, as they are at a `Drawn`.
@@ -59,16 +60,20 @@ last picture for them.
 
 - The viewer opens `control` with a number it hasn't used in the session, and after `Taking` opens `input` with the same number.
 - The shown side MUST do that `input`'s messages in order, each once the one before it is done, and MUST send `Took` once it has done them.
-  That is how the viewer knows an input arrived. `Took` MAY count several at once. An input the computer has no way to do, such as a key it
-  doesn't have or a place that is not on a display, does nothing and is counted.
+  That is how the viewer knows an input arrived. `Took` MAY count several at once.
+- When the computer has no way to do an input, such as a key it doesn't have, a place that is not on a display, or a text with a character
+  its keyboard can't type, the shown side MUST do none of it, and MUST send `Skipped` before the `Took` that counts it. A command typed with
+  a character left out is another command.
+- The shown side MUST type a text as it is, whatever keys are held down, since one user can hold Control while another types.
 - The shown side ends a control when its application stops the viewer, when the connection is lost, when its system can do no more inputs,
   and when `control` or `input` ends. It MUST then release each key and button held down, ignore what arrives in that `input`, and, if
   `control` is still open, send the last `Took` and then `Stopped`.
 - After `Stopped`, the viewer MUST cancel the `input`, and tell the users whose inputs weren't in a `Took` that they may not have been done.
   No user holds anything any more. A user who wants to go on asks again, and the viewer opens a new `control`.
 
-Users share a control. The viewer MUST send a key or button as pressed when the first user presses it, and as released when the last
-user holding it releases it or leaves. It sends `Done` when the last user leaves.
+Users share a control. Several can hold Shift, Control, Alt or Super. The viewer MUST send one of these as pressed when the first user
+presses it, and as released when the last user holding it releases it or leaves. It MUST refuse a user any other key or button that another
+user holds, since pressing it again would do nothing. It sends `Done` when the last user leaves.
 
 A key held down can repeat on the shown computer, and go on doing so until a loss is noticed. So a user's keyboard SHOULD send a key that
 repeats as pressed and released each time it does, and hold down only keys such as Shift and Control. A mouse button held as the connection

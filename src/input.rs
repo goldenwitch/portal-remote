@@ -91,6 +91,11 @@ impl Input {
 }
 
 impl Held {
+    /// Whether several users can hold it: Shift, Control, Alt or Super, which change what each of them does.
+    pub(crate) fn is_shared(self) -> bool {
+        matches!(self, Self::Key(0xe0..=0xe7))
+    }
+
     /// What releases this, with the pointer last at `at`. A button is only held once the pointer has
     /// been somewhere.
     pub(crate) fn release(self, at: Option<&Point>) -> Option<Input> {

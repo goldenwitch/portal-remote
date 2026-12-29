@@ -19,6 +19,15 @@ pub struct Display {
     pub size: Result<(u64, u64), String>,
 }
 
+/// Why an input was not done, for a person to read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotDone {
+    /// This one was not, and none of it was. Others can be.
+    This(String),
+    /// Nothing can be done here any more.
+    All(String),
+}
+
 /// How a display's pixels lie in memory, where the computer has to work that out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -47,14 +56,14 @@ pub trait System: Send + Sync + 'static {
     /// Why it can't, for a person to read.
     fn open(&self, display: &str) -> impl Future<Output = Result<Self::Capture, String>> + Send;
 
-    /// Does `input` here. What this computer has no way to do, such as press a key it does not have,
-    /// does nothing. Neither does one at a place that is not on a display. What it returns is dropped when
-    /// the viewer is stopped, which cuts the input short, such as long text part-way.
+    /// Does `input` here. Text comes out as it is, whatever keys are held down. What this returns is dropped
+    /// when the viewer is stopped, which cuts the input short, such as long text part-way.
     ///
     /// # Errors
     ///
-    /// Why nothing can be done here any more, for a person to read.
-    fn act(&self, input: Input) -> impl Future<Output = Result<(), String>> + Send;
+    /// Why it was not done. That is for this input alone where the computer has no way to do it, such as a
+    /// key it does not have, a character its keyboard can't type, or a place that is not on a display.
+    fn act(&self, input: Input) -> impl Future<Output = Result<(), NotDone>> + Send;
 
     /// How a display is read, or none where the computer did not have to work that out.
     fn layout(&self, _display: &str) -> impl Future<Output = Option<Layout>> + Send {

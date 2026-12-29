@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! The viewer. `design/session.md` holds the rules this side keeps.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, Typed, stock};
 use contracts_behaviors::{ConversationId, Refusal, Session};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 use crate::remote::{self, control, displays, input, layout, picture};
 use crate::{Connection, Display, Held, Image, Input, Layout, Link};
@@ -22,8 +22,11 @@ pub type ViewerBindings = remote::viewer::Bindings<(), (), ViewerInput, (), ()>;
 /// What the bindings keep for the viewer's inputs, which the type of a side's `Running` names.
 pub type ViewerInput = Arc<Grip>;
 
-/// The longest text one message carries, in bytes.
-const TEXT: usize = 4096;
+/// The longest text that can be sent at once, in bytes.
+const TEXT: usize = 65536;
+
+/// The most displays that can be shown at once, which is `remote.contract`'s limit on `picture`.
+const SHOWN: usize = 16;
 
 /// The longest name of a display, in bytes, and the most displays a computer has.
 const NAME: usize = 256;
@@ -225,9 +228,19 @@ impl<S: Session> Viewer<S> {
     #[must_use]
     pub fn picture(&self, display: &str) -> Picture {
         let mut pictures = locked(&self.pictures);
+        let shown = pictures.values().filter(|it| it.receiver_count() > 0);
+        let full = shown.count() >= SHOWN;
         let seen = match pictures.get(display) {
-            Some(shared) => shared.subscribe(),
-            None => {
+            Some(shared) if !full || shared.receiver_count() > 0 => shared.subscribe(),
+            _ if full => {
+                let ended = format!("no more than {SHOWN} displays can be shown at once");
+                let refused = Seen {
+                    ended: Some(ended),
+                    ..Seen::default()
+                };
+                watch::Sender::new(refused).subscribe()
+            }
+            _ => {
                 let shared = Arc::new(watch::Sender::new(Seen::default()));
                 let seen = shared.subscribe();
                 pictures.insert(display.to_owned(), shared.clone());
@@ -536,14 +549,13 @@ async fn show<S: Session>(
             () = shared.closed() => None,
             why = receiving => Some(why),
         };
+        // Its conversation is over, so what was last seen is no longer kept up to date.
+        shared.send_modify(|seen| seen.live = None);
         let mut pictures = locked(&pictures);
         // Someone can have asked for it again since the last let it go.
         if ended.is_some() || shared.receiver_count() == 0 {
             pictures.remove(&display);
-            shared.send_modify(|seen| {
-                seen.live = None;
-                seen.ended = ended;
-            });
+            shared.send_modify(|seen| seen.ended = ended);
             return;
         }
     }
@@ -640,7 +652,6 @@ async fn draw<S: Session>(
 pub struct Grip {
     queue: Mutex<Queue>,
     added: Notify,
-    progress: watch::Sender<Progress>,
 }
 
 #[derive(Default)]
@@ -648,23 +659,37 @@ struct Queue {
     waiting: VecDeque<Input>,
     /// How many inputs have been put in the queue, in all.
     count: u64,
+    /// Who waits to be told of each input that the computer has not said it is done with, by its place.
+    arrivals: BTreeMap<u64, Vec<oneshot::Sender<Result<(), Unarrived>>>>,
     /// What each user holds down.
     users: HashMap<u64, BTreeSet<Held>>,
     last_user: u64,
     /// Nothing more goes in.
     closed: bool,
+    /// Why the computer takes no more, once it doesn't.
+    stopped: Option<String>,
     /// Where the pointer was last put.
     at: Option<crate::Point>,
 }
 
-#[derive(Clone, Default)]
-struct Progress {
-    /// How many inputs the computer has taken.
-    taken: u64,
-    stopped: Option<String>,
-}
-
 impl Queue {
+    /// Tells those who wait for the inputs before `place` that each was done.
+    fn done_before(&mut self, place: u64) {
+        let left = self.arrivals.split_off(&place);
+        for arrival in std::mem::replace(&mut self.arrivals, left)
+            .into_values()
+            .flatten()
+        {
+            let _ = arrival.send(Ok(()));
+        }
+    }
+
+    /// Whether a user other than `user` holds `held`.
+    fn held_by_another(&self, user: u64, held: Held) -> bool {
+        let mut others = self.users.iter().filter(|(other, _)| **other != user);
+        others.any(|(_, holds)| holds.contains(&held))
+    }
+
     fn holders(&self, held: Held) -> usize {
         self.users
             .values()
@@ -720,20 +745,30 @@ impl Grip {
 
     /// Takes nothing more, and drops what was not sent.
     fn stop(&self, why: &str) {
-        {
-            let mut queue = locked(&self.queue);
-            queue.closed = true;
-            queue.waiting.clear();
-            queue.users.clear();
+        let mut queue = locked(&self.queue);
+        queue.closed = true;
+        queue.waiting.clear();
+        queue.users.clear();
+        queue.stopped.get_or_insert_with(|| why.to_owned());
+        for arrival in std::mem::take(&mut queue.arrivals).into_values().flatten() {
+            let _ = arrival.send(Err(Unarrived::Stopped(why.to_owned())));
         }
+        drop(queue);
         self.added.notify_one();
-        self.progress.send_if_modified(|progress| {
-            let first = progress.stopped.is_none();
-            if first {
-                progress.stopped = Some(why.to_owned());
-            }
-            first
-        });
+    }
+
+    /// Notes that the computer is done with the inputs up to `place`, that one included.
+    fn took(&self, place: u64) {
+        locked(&self.queue).done_before(place.saturating_add(1));
+    }
+
+    /// Notes that the computer did not do the input at `place`. It did those before it, as it would have said.
+    fn skipped(&self, place: u64, why: &str) {
+        let mut queue = locked(&self.queue);
+        queue.done_before(place);
+        for arrival in queue.arrivals.remove(&place).into_iter().flatten() {
+            let _ = arrival.send(Err(Unarrived::NotDone(why.to_owned())));
+        }
     }
 }
 
@@ -763,7 +798,6 @@ async fn take<S: Session>(
     let grip = Arc::new(Grip {
         queue: Mutex::default(),
         added: Notify::new(),
-        progress: watch::Sender::default(),
     });
     let inputs = kinds
         .input
@@ -776,10 +810,8 @@ async fn take<S: Session>(
         let following = async {
             loop {
                 match answers.next().await {
-                    Ok(control::Received::Took(took)) => {
-                        held.progress
-                            .send_modify(|progress| progress.taken = took.through);
-                    }
+                    Ok(control::Received::Took(took)) => held.took(took.through),
+                    Ok(control::Received::Skipped(it)) => held.skipped(it.place, &it.reason),
                     Ok(control::Received::Stopped(stopped)) => return stopped.reason,
                     _ => return "the session ended".to_owned(),
                 }
@@ -863,6 +895,10 @@ pub struct Hands {
 pub enum NotSent {
     /// It is somewhere on a display whose name is longer than any display's, 256 bytes.
     NoSuchDisplay,
+    /// Another user holds this key or button down. Only Shift, Control, Alt and Super can be held by several.
+    Held,
+    /// It is text of more than 65,536 bytes.
+    TooLong,
     /// The computer stopped taking inputs or the connection was lost, and why. [`Viewer::hands`] asks again.
     Stopped(String),
 }
@@ -871,6 +907,8 @@ impl fmt::Display for NotSent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoSuchDisplay => f.write_str("the computer has no such display"),
+            Self::Held => f.write_str("another user is holding this key or button down"),
+            Self::TooLong => write!(f, "text of more than {TEXT} bytes can't be sent at once"),
             Self::Stopped(why) => write!(f, "the computer stopped taking input: {why}"),
         }
     }
@@ -879,7 +917,7 @@ impl fmt::Display for NotSent {
 impl std::error::Error for NotSent {}
 
 impl Hands {
-    /// Sends `input`. A key or button that another user already holds stays down until each lets it go.
+    /// Sends `input`. Shift, Control, Alt or Super that another user holds too stays down until each lets it go.
     ///
     /// # Errors
     ///
@@ -888,14 +926,24 @@ impl Hands {
         if input.at().is_some_and(|at| at.display.len() > NAME) {
             return Err(NotSent::NoSuchDisplay);
         }
+        if matches!(&input, Input::Text(text) if text.len() > TEXT) {
+            return Err(NotSent::TooLong);
+        }
         let holds = input.holds();
+        let presses = match (holds, &input) {
+            (Some((held, true)), _) => Some(held),
+            (None, Input::Tap { code }) => Some(Held::Key(*code)),
+            _ => None,
+        };
         let mut queue = locked(&self.grip.queue);
         if queue.closed {
-            drop(queue);
-            let progress = self.grip.progress.borrow();
-            let why = progress.stopped.clone().unwrap_or_default();
-            return Err(NotSent::Stopped(why));
+            return Err(NotSent::Stopped(queue.stopped.clone().unwrap_or_default()));
         }
+        // A press of what is down already would do nothing, and so would the letting go.
+        if presses.is_some_and(|held| !held.is_shared() && queue.held_by_another(self.user, held)) {
+            return Err(NotSent::Held);
+        }
+        let before = queue.count;
         match (holds, input) {
             (Some((held, true)), input) => {
                 let first = queue.holders(held) == 0;
@@ -906,31 +954,35 @@ impl Hands {
             }
             (Some((held, false)), input) => queue.let_go(self.user, held, Some(input)),
             (None, Input::Tap { code }) => {
-                // One that someone holds is down already.
+                // One that is held down is down already.
                 if queue.holders(Held::Key(code)) == 0 {
                     queue.put(Input::Key { code, down: true });
                     queue.put(Input::Key { code, down: false });
                 }
             }
-            (None, Input::Text(text)) => {
-                let mut rest = text.as_str();
-                while !rest.is_empty() {
-                    let (now, later) = rest.split_at(rest.floor_char_boundary(TEXT));
-                    queue.put(Input::Text(now.to_owned()));
-                    rest = later;
-                }
-            }
             (None, input) => {
-                queue.put(input);
+                let coalesced = queue.put(input) == before;
+                return Ok(self.arrival(queue, before + u64::from(!coalesced)));
             }
         }
-        let number = queue.count;
+        let place = queue.count;
+        if place == before {
+            // There was nothing to do.
+            let (done, arrival) = oneshot::channel();
+            let _ = done.send(Ok(()));
+            return Ok(Arrival(arrival));
+        }
+        // Of a tap, what counts is whether it was pressed.
+        Ok(self.arrival(queue, before + 1))
+    }
+
+    /// What tells of the input at `place` in the queue.
+    fn arrival(&self, mut queue: MutexGuard<'_, Queue>, place: u64) -> Arrival {
+        let (told, arrival) = oneshot::channel();
+        queue.arrivals.entry(place).or_default().push(told);
         drop(queue);
         self.grip.added.notify_one();
-        Ok(Arrival {
-            number,
-            progress: self.grip.progress.subscribe(),
-        })
+        Arrival(arrival)
     }
 }
 
@@ -957,19 +1009,23 @@ impl Drop for Hands {
 }
 
 /// An input on its way.
-#[derive(Clone)]
-pub struct Arrival {
-    number: u64,
-    progress: watch::Receiver<Progress>,
-}
+pub struct Arrival(oneshot::Receiver<Result<(), Unarrived>>);
 
-/// The computer stopped taking inputs before it said it had this one, and why. It may have had it.
+/// Why an input that was sent was not done, or may not have been.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unarrived(pub String);
+pub enum Unarrived {
+    /// The computer did none of it, and said why, as where its keyboard has no key for a character of a text.
+    NotDone(String),
+    /// The computer stopped taking inputs before it said it had this one, and why. It may have done it.
+    Stopped(String),
+}
 
 impl fmt::Display for Unarrived {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the computer did not say it had it: {}", self.0)
+        match self {
+            Self::NotDone(why) => write!(f, "the computer did not do it: {why}"),
+            Self::Stopped(why) => write!(f, "the computer did not say it had it: {why}"),
+        }
     }
 }
 
@@ -980,18 +1036,21 @@ impl Arrival {
     ///
     /// # Errors
     ///
-    /// The computer stopped taking inputs without saying it had this one.
-    pub async fn arrived(mut self) -> Result<(), Unarrived> {
-        let number = self.number;
-        let now = self
-            .progress
-            .wait_for(|now| now.taken >= number || now.stopped.is_some())
-            .await
-            .map_err(|_| Unarrived("the viewer left".to_owned()))?;
-        if now.taken >= number {
-            Ok(())
-        } else {
-            Err(Unarrived(now.stopped.clone().unwrap_or_default()))
-        }
+    /// The computer did not do it, or stopped taking inputs without saying it had this one.
+    pub async fn arrived(self) -> Result<(), Unarrived> {
+        let told = self.0.await;
+        told.unwrap_or_else(|_| Err(Unarrived::Stopped(LEFT.to_owned())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SHOWN;
+
+    #[test]
+    fn as_many_displays_are_shown_as_the_contract_allows() {
+        let contract = crate::remote::contract();
+        let picture = contract.kind("picture").expect("a kind");
+        assert_eq!(picture.limit() as usize, SHOWN);
     }
 }
