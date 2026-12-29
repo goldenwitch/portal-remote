@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BUSL-1.1
-//! Two real portals, over a network in memory.
+//! Two real portals, over a network in memory, and what Portal says of their connection.
 
 use contracts_behaviors::Contracted;
 use contracts_behaviors::testing::within;
 use portal::Portal;
 use portal_dropspot::testing::{Community, settings};
-use portal_remote::{Viewer, remote, shown};
+use portal_remote::{Connection, NotSent, Presence, Viewer, remote, shown};
 
 use crate::support::{Computer, image, is, key, until};
 
@@ -15,18 +15,21 @@ async fn a_display_is_seen_and_a_key_pressed_over_a_portal() {
     settings.extensions = contracts_portal::extensions(&remote::contract());
     let community = Community::in_memory(settings).expect("a community");
     let (one, other) = (community.portal(), community.portal());
+    let (one, other) = (one.expect("a portal"), other.expect("a portal"));
+    let (to_viewer, to_shown) = (Connection::of(one.state()), Connection::of(other.state()));
     let (one, other) = tokio::join!(
-        Contracted::start(one.expect("a portal"), remote::viewer::SIDE),
-        Contracted::start(other.expect("a portal"), remote::shown::SIDE),
+        Contracted::start(one, remote::viewer::SIDE),
+        Contracted::start(other, remote::shown::SIDE),
     );
 
     let computer = Computer::new();
-    let (bindings, sharing) = shown(computer.clone());
+    let (bindings, sharing) = shown(computer.clone(), to_shown);
     let _showing = bindings.run(other.expect("a side")).expect("bindings");
     sharing.allow();
     let viewer = Viewer::<Portal>::new();
     let viewing = Viewer::<Portal>::bindings().run(one.expect("a side"));
-    viewer.join(viewing.expect("bindings").kinds());
+    let viewing = viewing.expect("bindings");
+    viewer.join(viewing.kinds(), to_viewer);
 
     let mut picture = viewer.picture("main");
     until(&mut picture, |latest| is(latest, &image(100, 70, 1))).await;
@@ -34,4 +37,20 @@ async fn a_display_is_seen_and_a_key_pressed_over_a_portal() {
     let pressed = hands.send(key(4, true)).expect("sent");
     within(pressed.arrived()).await.expect("arrived");
     assert_eq!(computer.done(), [key(4, true)]);
+
+    // Portal loses the connection, and finds it again.
+    computer.show("main", image(100, 70, 2));
+    let severed = viewing.side().session().sever_tunnels().await;
+    assert!(severed > 0);
+    let mut presence = viewer.presence();
+    let lost = presence.wait_for(|now| *now == Presence::Lost);
+    within(lost).await.expect("the loss is told");
+    until(&mut picture, |latest| is(latest, &image(100, 70, 2))).await;
+    assert_eq!(*presence.borrow(), Presence::Here);
+    assert_eq!(computer.done(), [key(4, false)]);
+    let lost = "the connection was lost".to_owned();
+    assert_eq!(hands.send(key(5, true)).err(), Some(NotSent::Stopped(lost)));
+    let hands = within(viewer.hands()).await.expect("let in");
+    let pressed = hands.send(key(5, true)).expect("sent");
+    within(pressed.arrived()).await.expect("arrived");
 }

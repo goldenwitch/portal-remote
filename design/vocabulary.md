@@ -19,4 +19,3 @@
   share.
 - **Hands**: one user's part in a control, with the keys and buttons that user holds down.
 - **Let in**: allowed by the shown side's application to see and use the computer.
-- **Outage**: two seconds in which a side hears nothing in `alive`, and the time after that until it does.

@@ -40,14 +40,12 @@
 <rect x="20" y="392" width="942" height="96" rx="8" class="row rem"/>
 <text x="34" y="416" class="n" text-anchor="start">Portal Remote</text>
 <text x="34" y="444" class="b" text-anchor="start">Viewer</text>
-<text x="500.0" y="436" class="b" text-anchor="middle">displays · picture · control · input · layout</text>
-<text x="500.0" y="454" class="b" text-anchor="middle">alive</text>
+<text x="500.0" y="445" class="b" text-anchor="middle">displays · picture · control · input · layout</text>
 <text x="944" y="444" class="b" text-anchor="end">Shown side</text>
 <path d="M288 472H712" class="a" marker-start="url(#m)" marker-end="url(#m)"/>
-<text x="985" y="434" class="s" text-anchor="start">An outage: held keys are released,</text>
-<text x="985" y="452" class="s" text-anchor="start">and the picture is out of date</text>
-<rect x="1252" y="422" width="168" height="30" rx="8" class="hot"/>
-<text x="1260" y="442" class="k" text-anchor="start">2 seconds, in alive</text>
+<text x="985" y="434" class="s" text-anchor="start">Held keys are released, and the</text>
+<text x="985" y="452" class="s" text-anchor="start">picture is out of date</text>
+<text x="1260" y="442" class="s" text-anchor="start">none: Portal says so</text>
 <path d="M310 491V528" class="v" marker-end="url(#m)"/>
 <text x="324" y="515" class="g" text-anchor="start">a picture, a control or an input is one conversation</text>
 <rect x="20" y="532" width="942" height="96" rx="8" class="row con"/>

@@ -20,7 +20,6 @@ The application's contract
 
 ```text
 include remote desk viewer
-precede remote.alive write_image
 precede remote.control write_image
 precede remote.input write_image
 ```
@@ -31,19 +30,22 @@ contracts_build::Build::new("rescue.contract")
     .compile()
 ```
 
-The application SHOULD rank these three above each of its kinds that sends a lot at once, as `write_image` does. While such a
-transfer waits for the other computer to take it, it can otherwise fill the session's window, and the wait for `alive` is taken for
-an outage. Each of the three takes one `stream_window_bytes` of the community's `session_window_bytes`, and an application's side
+The application SHOULD rank these two above each of its kinds that sends a lot at once, as `write_image` does. While such a transfer
+waits for the other computer to take it, it can otherwise fill the session's window, and keys and clicks wait behind it. Each of the two
+takes one `stream_window_bytes` of the community's `session_window_bytes`, and an application's side
 doesn't start in a community without that room.
 
-An application with no conversations of its own uses `remote.contract` as its contract.
+The whole contract is in the community's manifest, so a new version of Portal Remote that changes `remote.contract` means minting the
+community again. An application with no conversations of its own uses `remote.contract` as its contract.
 
 ## On the computer shown
 
 For each session:
 
 ```rust
-let (remote, sharing) = portal_remote::shown(system.clone());
+let connection = Connection::of(portal.state());
+let side = Contracted::start(portal, rescue::machine::SIDE).await?;
+let (remote, sharing) = portal_remote::shown(system.clone(), connection);
 let running = rescue::machine::Bindings { write_image: .., remote }.run(side)?;
 
 sharing.allow();                     // when the person there agrees, or at once if no one has to
@@ -52,7 +54,7 @@ sharing.leave("Restarting.");        // before closing the side
 sharing.released().await;            // before the program exits, so that no key is left down
 ```
 
-The viewer waits until `allow`, `stop` or `leave`. Dropping `sharing` does what `leave` does, so keep it for as long as the viewer
+The viewer waits until `allow`, `stop` or `leave`. The application's own conversations don't. Dropping `sharing` does what `leave` does, so keep it for as long as the viewer
 may be in.
 
 ## On the other computer
@@ -63,14 +65,16 @@ One `Viewer` serves every session with that computer in turn:
 let viewer = Viewer::new();
 
 // For each session:
+let connection = Connection::of(portal.state());
+let side = Contracted::start(portal, rescue::desk::SIDE).await?;
 let running = rescue::desk::Bindings { write_image: .., remote: Viewer::<Portal>::bindings() }.run(side)?;
-viewer.join(running.remote.clone());
+viewer.join(running.remote.clone(), connection);
 
 viewer.leave();                      // before closing the side
 ```
 
-A picture a user keeps is shown again in the next session, once the viewer is let in. Hands end with the session, and the user asks
-for them again.
+A picture a user keeps is shown again in the next session, once the viewer is let in. Hands end when the connection
+is lost, and the user asks for them again.
 
 A person and a script can use the computer at the same time, each with hands of their own from `viewer.hands()`.
 
@@ -78,4 +82,4 @@ A person and a script can use the computer at the same time, each with hands of 
 
 A user at a page is reached over the application's own connection, which can break while the session goes on, as when a phone sleeps.
 Portal Remote can't see that connection. The application MUST get hands for each page, and MUST drop them when the page closes or
-nothing has been heard from it for two seconds. Dropping hands releases what they hold down.
+the application finds that it can't reach it. Dropping hands releases what they hold down.

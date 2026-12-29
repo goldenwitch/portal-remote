@@ -25,11 +25,15 @@ pub struct Image {
 }
 
 impl Image {
-    /// An image of `pixels`, or none if they are not `width` by `height` of them, or there are none or
+    /// An image of `pixels`, whose alpha is taken as opaque, or none if they are not `width` by `height` of them, or there are none or
     /// more than 67,108,864.
     #[must_use]
-    pub fn new(width: u64, height: u64, pixels: Vec<u8>) -> Option<Self> {
+    pub fn new(width: u64, height: u64, mut pixels: Vec<u8>) -> Option<Self> {
         let (width, height, length) = sizes(width, height)?;
+        // Many displays leave a pixel's fourth byte unset.
+        for pixel in pixels.as_chunks_mut::<PIXEL>().0 {
+            pixel[PIXEL - 1] = u8::MAX;
+        }
         (pixels.len() == length).then_some(Self {
             width,
             height,
@@ -113,29 +117,31 @@ impl Image {
         encoder.finish().expect("writing to memory")
     }
 
-    /// Draws tile `x`, `y`, from what [`Image::tile`] gave. False, with nothing drawn, if it is not a
-    /// tile of this image.
-    pub(crate) fn draw(&mut self, x: u64, y: u64, data: &[u8]) -> bool {
-        let Some(rows) = self.rows(x, y) else {
-            return false;
-        };
-        let rows: Vec<_> = rows.collect();
-        let length = rows.iter().map(ExactSizeIterator::len).sum();
+    /// The pixels of tile `x`, `y`, from what [`Image::tile`] gave, or none if it is not a tile of this
+    /// image.
+    pub(crate) fn inflate(&self, x: u64, y: u64, data: &[u8]) -> Option<Vec<u8>> {
+        let length = self.rows(x, y)?.map(|row| row.len()).sum();
         // One byte past a tile is enough to refuse it, however much it would inflate to.
         let mut pixels = Vec::with_capacity(length + 1);
         let inflated = ZlibDecoder::new(data)
             .take(length as u64 + 1)
             .read_to_end(&mut pixels);
-        if inflated.is_err() || pixels.len() != length {
-            return false;
-        }
-        let mut from = pixels.as_slice();
-        for row in rows {
+        (inflated.is_ok() && pixels.len() == length).then_some(pixels)
+    }
+
+    /// Draws tile `x`, `y`, from the pixels [`Image::inflate`] gave.
+    pub(crate) fn draw(&mut self, x: u64, y: u64, pixels: &[u8]) {
+        let mut from = pixels;
+        for row in self.rows(x, y).into_iter().flatten() {
             let (now, rest) = from.split_at(row.len());
             self.pixels[row].copy_from_slice(now);
             from = rest;
         }
-        true
+    }
+
+    /// How many tiles it is cut into.
+    pub(crate) fn tiles(&self) -> usize {
+        self.width.div_ceil(TILE) * self.height.div_ceil(TILE)
     }
 }
 
@@ -170,7 +176,8 @@ mod tests {
         let tiles = sent.changed(None);
         assert_eq!(tiles, [(0, 0), (1, 0), (0, 1), (1, 1)]);
         for (x, y) in tiles {
-            assert!(drawn.draw(x, y, &sent.tile(x, y)));
+            let pixels = drawn.inflate(x, y, &sent.tile(x, y)).expect("a tile");
+            drawn.draw(x, y, &pixels);
         }
         assert_eq!(drawn, sent);
     }
@@ -187,15 +194,13 @@ mod tests {
     #[test]
     fn what_is_not_a_tile_of_the_image_is_refused() {
         let sent = image();
-        let mut drawn = Image::blank(100, 70).expect("an image");
-        let blank = drawn.clone();
+        let drawn = Image::blank(100, 70).expect("an image");
         // Past the edges, of another tile's size, and not deflated.
-        assert!(!drawn.draw(2, 0, &sent.tile(0, 0)));
-        assert!(!drawn.draw(u64::MAX, 0, &sent.tile(0, 0)));
-        assert!(!drawn.draw(1, 0, &sent.tile(0, 0)));
-        assert!(!drawn.draw(0, 0, &sent.tile(1, 0)));
-        assert!(!drawn.draw(0, 0, b"tile"));
-        assert_eq!(drawn, blank);
+        assert_eq!(drawn.inflate(2, 0, &sent.tile(0, 0)), None);
+        assert_eq!(drawn.inflate(u64::MAX, 0, &sent.tile(0, 0)), None);
+        assert_eq!(drawn.inflate(1, 0, &sent.tile(0, 0)), None);
+        assert_eq!(drawn.inflate(0, 0, &sent.tile(1, 0)), None);
+        assert_eq!(drawn.inflate(0, 0, b"tile"), None);
     }
 
     #[test]

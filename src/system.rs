@@ -38,8 +38,9 @@ pub trait System: Send + Sync + 'static {
     /// The displays there are now, and each change to them.
     fn displays(&self) -> watch::Receiver<Vec<Display>>;
 
-    /// Starts reading a display. It can take as long as a person takes to allow it. Dropping what it
-    /// returns gives up.
+    /// Starts reading a display. It can take as long as a person takes to allow it, and it is dropped if the
+    /// viewer gives up. A display is opened again each time the connection comes back, so a system that asks
+    /// a person asks once for the session.
     ///
     /// # Errors
     ///
@@ -77,9 +78,10 @@ pub trait System: Send + Sync + 'static {
 
 /// A display being read, until it is dropped.
 pub trait Capture: Send + 'static {
-    /// What the display shows. The first call answers as soon as it can, and each one after it once the
-    /// display may have changed. It is asked only when the picture can be sent, so it reads the display
-    /// then. Dropping what it returns loses nothing.
+    /// What the display shows, read now. The first call answers as soon as it can. Each one after it waits
+    /// until the display may have changed since the last answer, or for a moment where the system can't tell:
+    /// one that answered at once would be called again at once. It can be dropped before it answers, and the
+    /// next call must then still see what changed.
     ///
     /// # Errors
     ///

@@ -3,17 +3,15 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use crate::remote::{self, control, displays, input, layout, picture};
+use crate::{
+    Button, Capture, Connection, Display, Held, Image, Input, Layout, Point, System, cut, reason,
+};
 use contracts_behaviors::Failed;
 use contracts_behaviors::typed::{Answer, Source, stock};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until};
-
-use crate::remote::{self, alive, control, displays, input, layout, picture};
-use crate::{
-    Button, Capture, Display, Held, Image, Input, Layout, Point, QUIET_AFTER, System, cut, reason,
-};
 
 /// The last usage of a key on USB's keyboard page.
 const LAST_KEY: u64 = 0xe7;
@@ -107,6 +105,11 @@ async fn stopped(mut standing: Standings) -> String {
     }
 }
 
+/// Whether the sharing is stopped because the session is ending.
+fn leaving(standing: &Standings) -> bool {
+    matches!(*standing.borrow(), Standing::Stopped { leaving: true, .. })
+}
+
 /// Once the viewer is let in, or why it is not.
 async fn let_in(mut standing: Standings) -> Result<(), String> {
     match standing
@@ -135,24 +138,23 @@ async fn while_let_in<T>(
 
 /// One session's bindings for the computer shown, and the application's hold on it. The application
 /// passes the bindings with its own as it starts its side, and calls [`Sharing::allow`] once the viewer
-/// may see and use the computer.
-pub fn shown<Y: System>(system: Arc<Y>) -> (ShownBindings<Y>, Sharing) {
+/// may see and use the computer. `connection` is the session's, by which what the viewer holds is released
+/// when it is lost.
+pub fn shown<Y: System>(system: Arc<Y>, connection: Connection) -> (ShownBindings<Y>, Sharing) {
     let (sharing, standing) = watch::channel(Standing::Asked);
     let hands = Arc::new(Hands {
         system: system.clone(),
         standing: standing.clone(),
-        heard: watch::Sender::new(Instant::now()),
-        outages: watch::Sender::new(0),
+        connection,
         grip: watch::Sender::new(None),
         holding: tokio::sync::Mutex::default(),
     });
     let bindings = remote::shown::Bindings {
-        alive: hears(&hands),
         control: controls(&hands),
         displays: lists(&system, &standing),
         input: takes(&hands),
         layout: lays(&system, &standing),
-        picture: draws(&system, &standing, hands.outages.subscribe()),
+        picture: draws(&system, &standing),
     };
     let sharing = Sharing {
         standing: sharing,
@@ -163,34 +165,7 @@ pub fn shown<Y: System>(system: Arc<Y>) -> (ShownBindings<Y>, Sharing) {
 
 /// The bindings [`shown`] gives.
 pub type ShownBindings<Y> =
-    remote::shown::Bindings<(), Grip, (), Option<Arc<Grip>>, (), Showing<<Y as System>::Capture>>;
-
-/// Answers the viewer, and notes when it was heard.
-fn hears<Y: System>(hands: &Arc<Hands<Y>>) -> alive::Shown<()> {
-    let hands = hands.clone();
-    alive::Shown::new(alive::ShownSources {
-        context: |_| (),
-        hearing: move |_, here: remote::Here| {
-            hands.heard.send_replace(Instant::now());
-            hands.outages.send_if_modified(|outages| {
-                let more = here.outages > *outages;
-                *outages = here.outages.max(*outages);
-                more
-            });
-            let leaving = matches!(
-                *hands.standing.borrow(),
-                Standing::Stopped { leaving: true, .. }
-            );
-            stock::once(async move {
-                if leaving {
-                    alive::Hearing::Leaving
-                } else {
-                    alive::Hearing::Heard
-                }
-            })
-        },
-    })
-}
+    remote::shown::Bindings<Grip, (), Option<Arc<Grip>>, (), Showing<<Y as System>::Capture>>;
 
 /// Tells the viewer the displays, and each change to them.
 struct Lister {
@@ -255,23 +230,20 @@ impl Source<displays::Looking> for Lister {
             });
             Ok(match next.await {
                 Ok(message) => message,
+                Err(_) if leaving(&standing) => displays::Looking::Leaving,
                 Err(reason) => remote::Gone { reason }.into(),
             })
         })
     }
 }
 
-/// A display being shown: what is read of it, from its opening until it is drawn from.
-pub struct Showing<C>(Mutex<Option<(C, Image)>>);
+/// A display being shown, from when it is opened until its conversation ends or the sharing stops.
+pub struct Showing<C>(Arc<tokio::sync::Mutex<Option<Reader<C>>>>);
 
-fn draws<Y: System>(
-    system: &Arc<Y>,
-    standing: &Standings,
-    outages: watch::Receiver<u64>,
-) -> picture::Shown<Showing<Y::Capture>> {
+fn draws<Y: System>(system: &Arc<Y>, standing: &Standings) -> picture::Shown<Showing<Y::Capture>> {
     let (system, opening, drawing) = (system.clone(), standing.clone(), standing.clone());
     picture::Shown::new(picture::ShownSources {
-        context: |_| Showing(Mutex::new(None)),
+        context: |_| Showing(Arc::default()),
         opening: move |showing: Arc<Showing<Y::Capture>>, show: remote::Show| {
             let (system, standing) = (system.clone(), opening.clone());
             stock::once(async move {
@@ -283,9 +255,18 @@ fn draws<Y: System>(
                 match opened.await {
                     Ok((capture, first)) => {
                         let (width, height) = (first.width(), first.height());
-                        *showing.0.lock().expect("unpoisoned") = Some((capture, first));
+                        let (open, closed) = watch::channel(());
+                        *showing.0.lock().await = Some(Reader {
+                            _open: open,
+                            capture,
+                            read: Some(Arc::new(first)),
+                            sent: None,
+                            queued: VecDeque::new(),
+                        });
+                        close_once_stopped(&showing, standing, closed);
                         remote::Sized { width, height }.into()
                     }
+                    Err(_) if leaving(&standing) => picture::Opening::Leaving,
                     Err(why) => remote::Refused {
                         reason: reason(&why),
                     }
@@ -293,58 +274,68 @@ fn draws<Y: System>(
                 }
             })
         },
-        drawing: move |showing: Arc<Showing<Y::Capture>>, _| {
-            let opened = showing.0.lock().expect("unpoisoned").take();
-            let (capture, first) = opened.unzip();
-            Drawer {
-                standing: drawing.clone(),
-                outages: outages.clone(),
-                caught: 0,
-                capture,
-                read: first.map(Arc::new),
-                sent: None,
-                queued: VecDeque::new(),
-            }
+        drawing: move |showing: Arc<Showing<Y::Capture>>, _| Drawer {
+            standing: drawing.clone(),
+            showing,
         },
     })
 }
 
-/// Sends a display's picture: the tiles that changed since the last one, read when the viewer can take
-/// them.
-struct Drawer<C> {
+/// Stops reading a display once the sharing stops, though the viewer may not be asking for it, or be
+/// reached.
+fn close_once_stopped<C: Capture>(
+    showing: &Arc<Showing<C>>,
     standing: Standings,
-    outages: watch::Receiver<u64>,
-    /// The outages the viewer has been told this picture has caught up with.
-    caught: u64,
-    capture: Option<C>,
+    mut closed: watch::Receiver<()>,
+) {
+    let showing = Arc::downgrade(showing);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = closed.changed() => return,
+            _ = stopped(standing) => {}
+        }
+        if let Some(showing) = showing.upgrade() {
+            showing.0.lock().await.take();
+        }
+    });
+}
+
+/// Reads a display, and says how each picture differs from the last.
+struct Reader<C> {
+    /// Dropped with it, which is how others know it is closed.
+    _open: watch::Sender<()>,
+    capture: C,
     /// What was read and is not queued yet.
     read: Option<Arc<Image>>,
     sent: Option<Arc<Image>>,
     queued: VecDeque<picture::Drawing>,
 }
 
-impl<C: Capture> Drawer<C> {
-    /// Reads the display until it differs from what was sent, and queues what differs. Dropped part-way, it
-    /// loses nothing.
-    async fn read(&mut self) -> Result<(), String> {
+impl<C: Capture> Reader<C> {
+    /// The next message, once there is one: the display is read until it differs from what was sent. Dropped
+    /// part-way, it loses nothing.
+    async fn next(&mut self) -> Result<picture::Drawing, String> {
         while self.queued.is_empty() {
-            let now = match (&self.read, &mut self.capture) {
-                (Some(read), _) => read.clone(),
-                (None, Some(capture)) => {
-                    let read = Arc::new(capture.next().await?);
+            let now = match &self.read {
+                Some(read) => read.clone(),
+                None => {
+                    let read = Arc::new(self.capture.next().await?);
                     self.read = Some(read.clone());
                     read
                 }
-                (None, None) => return Err("the display is not being read".to_owned()),
             };
             let before = self.sent.clone().filter(|sent| sent.same_size(&now));
             let resized = self.sent.is_some() && before.is_none();
-            // Comparing and deflating a large picture would hold up the session's other tasks.
+            // Comparing and deflating a large picture would hold up the session's other tasks. It stops once
+            // no one waits for it.
+            let waiting = Arc::new(());
+            let wanted = Arc::downgrade(&waiting);
             let tiles = tokio::task::spawn_blocking({
                 let now = now.clone();
                 move || {
                     now.changed(before.as_deref())
                         .into_iter()
+                        .take_while(|_| wanted.strong_count() > 0)
                         .map(|(x, y)| {
                             let data = now.tile(x, y);
                             remote::Tile { x, y, data }.into()
@@ -355,6 +346,7 @@ impl<C: Capture> Drawer<C> {
             let tiles = tiles
                 .await
                 .map_err(|_| "the picture could not be sent".to_owned())?;
+            drop(waiting);
             self.read = None;
             if tiles.is_empty() {
                 continue;
@@ -368,39 +360,28 @@ impl<C: Capture> Drawer<C> {
             self.queued.push_back(picture::Drawing::Drawn);
             self.sent = Some(now);
         }
-        Ok(())
-    }
-
-    /// The next message, once there is one.
-    async fn message(&mut self) -> Result<picture::Drawing, String> {
-        if self.queued.is_empty() {
-            let (mut outages, caught) = (self.outages.clone(), self.caught);
-            let noticed = async move {
-                let now = outages.wait_for(|now| *now > caught).await.map(|now| *now);
-                match now {
-                    Ok(now) => now,
-                    Err(_) => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                biased;
-                outages = noticed => {
-                    self.caught = outages;
-                    return Ok(remote::Caught { outages }.into());
-                }
-                read = self.read() => read?,
-            }
-        }
         Ok(self.queued.pop_front().expect("something was read"))
     }
+}
+
+/// Sends one picture, each time the viewer asks for one.
+struct Drawer<C> {
+    standing: Standings,
+    showing: Arc<Showing<C>>,
 }
 
 impl<C: Capture> Source<picture::Drawing> for Drawer<C> {
     fn next(&mut self) -> Answer<'_, picture::Drawing> {
         Box::pin(async move {
-            let standing = self.standing.clone();
-            Ok(match while_let_in(&standing, self.message()).await {
+            let next = while_let_in(&self.standing, async {
+                match &mut *self.showing.0.lock().await {
+                    Some(reader) => reader.next().await,
+                    None => Err("the display is no longer read".to_owned()),
+                }
+            });
+            Ok(match next.await {
                 Ok(message) => message,
+                Err(_) if leaving(&self.standing) => picture::Drawing::Leaving,
                 Err(why) => remote::Gone {
                     reason: reason(&why),
                 }
@@ -511,10 +492,7 @@ struct Holding {
 struct Hands<Y> {
     system: Arc<Y>,
     standing: Standings,
-    /// When the viewer was last heard.
-    heard: watch::Sender<Instant>,
-    /// How many outages the viewer has noticed.
-    outages: watch::Sender<u64>,
+    connection: Connection,
     /// The grip whose inputs are done, until everything it held is released.
     grip: watch::Sender<Option<Arc<Grip>>>,
     /// One input is done at a time.
@@ -532,14 +510,14 @@ impl<Y: System> Hands<Y> {
             let _holding = self.holding.lock().await;
             self.grip.send_replace(Some(grip.clone()));
         }
-        self.heard.send_replace(Instant::now());
+        let losses = self.connection.losses();
         let (hands, grip) = (self.clone(), grip.clone());
         tokio::spawn(async move {
             let why = tokio::select! {
                 biased;
                 why = stopped(hands.standing.clone()) => why,
                 why = grip.over() => why,
-                () = hands.quiet() => "nothing was heard from the viewer".to_owned(),
+                () = hands.connection.broken_since(losses) => "the connection was lost".to_owned(),
             };
             grip.end(&why);
             hands.release().await;
@@ -548,17 +526,6 @@ impl<Y: System> Hands<Y> {
                 .send_modify(|progress| progress.stopped = grip.over.borrow().clone());
         });
         let_in(self.standing.clone()).await
-    }
-
-    /// Once nothing has been heard from the viewer for too long.
-    async fn quiet(&self) {
-        loop {
-            let until = *self.heard.borrow() + QUIET_AFTER;
-            if until <= Instant::now() {
-                return;
-            }
-            sleep_until(until).await;
-        }
     }
 
     /// Does one input, unless its grip is over or the viewer has been stopped. Either cuts it short.

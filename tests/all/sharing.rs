@@ -61,14 +61,14 @@ async fn stopping_takes_effect_at_the_computer_shown_whatever_the_viewer_does() 
     idle().await;
     assert_eq!(computer.done(), [key(4, true)]);
     // Nothing the viewer sends arrives, and nothing it is sent does either.
-    shared.up.send_replace(false);
+    shared.cut();
     let late = hands.send(key(5, true)).expect("sent");
     shared.sharing.stop("that's enough");
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(computer.done(), [key(4, false)], "released at once");
     computer.show("main", image(100, 70, 2));
-    shared.up.send_replace(true);
+    shared.mend();
 
     let latest = until(&mut picture, |latest| latest.ended.is_some()).await;
     assert_eq!(latest.ended.as_deref(), Some("that's enough"));
@@ -371,4 +371,28 @@ async fn hands_asked_for_just_after_joining_are_in_the_new_session() {
     idle().await;
     let pressed = hands.send(key(4, true)).expect("sent");
     within(pressed.arrived()).await.expect("arrived");
+}
+
+/// The display is no longer read, though the viewer can't be told.
+#[tokio::test(start_paused = true)]
+async fn stopping_closes_the_display_with_no_connection() {
+    let (viewer, computer, shared) = let_in().await;
+    let mut picture = viewer.picture("main");
+    until(&mut picture, |latest| latest.current).await;
+    assert_eq!(computer.reading(), 1);
+    shared.cut();
+    computer.show("main", image(100, 70, 2));
+    idle().await;
+    shared.sharing.stop("that's enough");
+    idle().await;
+    assert_eq!(computer.reading(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tap_is_a_key_pressed_and_let_go() {
+    let (viewer, computer, _shared) = let_in().await;
+    let hands = within(viewer.hands()).await.expect("let in");
+    let tapped = hands.send(Input::Tap { code: 0x2a }).expect("sent");
+    within(tapped.arrived()).await.expect("arrived");
+    assert_eq!(computer.done(), [key(0x2a, true), key(0x2a, false)]);
 }

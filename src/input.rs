@@ -46,6 +46,9 @@ pub enum Input {
     /// A key pressed or released: the one in this place on a keyboard, whatever is printed on it, by its
     /// USB HID usage on the keyboard page.
     Key { code: u64, down: bool },
+    /// A key pressed and let go at once. It is how to send a key that repeats while it is held, each time it
+    /// does: the repeats then stop when the connection is lost, before anyone has noticed that it is.
+    Tap { code: u64 },
     /// Text typed, whatever keyboard either computer has.
     Text(String),
     /// The pointer moved.
@@ -82,7 +85,7 @@ impl Input {
     pub(crate) fn at(&self) -> Option<&Point> {
         match self {
             Self::Move(at) | Self::Button { at, .. } | Self::Scroll { at, .. } => Some(at),
-            Self::Key { .. } | Self::Text(_) => None,
+            Self::Key { .. } | Self::Tap { .. } | Self::Text(_) => None,
         }
     }
 }

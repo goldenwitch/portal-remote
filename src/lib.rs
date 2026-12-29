@@ -15,30 +15,24 @@
 //! # }
 //! ```
 
+mod connection;
 mod image;
 mod input;
 mod shown;
 mod system;
 mod viewer;
 
-use std::time::Duration;
-
+pub use connection::{Connection, Link};
 pub use image::Image;
 pub use input::{Button, Held, Input, Point};
 pub use shown::{Sharing, shown};
 pub use system::{Capture, Display, Layout, System};
 pub use viewer::{
     Arrival, Displays, Hands, Latest, NotSent, NotTaken, Picture, Presence, Unarrived, Viewer,
-    ViewerBindings, ViewerInput, ViewerKinds, ViewerOutages,
+    ViewerBindings, ViewerInput, ViewerKinds,
 };
 
 contracts_behaviors::include_contract!(remote);
-
-/// How long after each answer the viewer says again that it is here.
-pub const HERE_EVERY: Duration = Duration::from_millis(500);
-
-/// How long a side hears nothing before it takes the other to be out of reach.
-pub const QUIET_AFTER: Duration = Duration::from_secs(2);
 
 /// `text` as far as `most` bytes, cut at a character.
 fn cut(text: &str, most: usize) -> String {

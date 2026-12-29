@@ -3,7 +3,7 @@
 
 Portal Remote is one layer among several, here with [Portal Rescue](https://github.com/goldenwitch/portal-rescue) as the
 application. The last two columns say what each layer does when the connection between the computers is lost, and which of them time
-it.
+it. Portal alone does, and the layers above act on what it says.
 
 ![The layers from the page to the network, what passes at each, and what each does when the connection is lost](stack.svg)
 

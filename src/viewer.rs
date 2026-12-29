@@ -9,20 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, Typed, stock};
 use contracts_behaviors::{ConversationId, Refusal, Session};
 use tokio::sync::{Notify, watch};
-use tokio::time::{sleep, timeout};
 
-use crate::remote::{self, alive, control, displays, input, layout, picture};
-use crate::{Display, HERE_EVERY, Held, Image, Input, Layout, QUIET_AFTER};
+use crate::remote::{self, control, displays, input, layout, picture};
+use crate::{Connection, Display, Held, Image, Input, Layout, Link};
 
 /// What running the viewer's bindings gives [`Viewer::join`].
-pub type ViewerKinds<S> = remote::viewer::Kinds<S, ViewerOutages, (), (), ViewerInput, (), ()>;
+pub type ViewerKinds<S> = remote::viewer::Kinds<S, (), (), ViewerInput, (), ()>;
 
 /// The viewer's bindings, which the application passes with its own.
-pub type ViewerBindings = remote::viewer::Bindings<ViewerOutages, (), (), ViewerInput, (), ()>;
-
-/// What the bindings keep for `alive`: how many outages the viewer has noticed in the session. The type of a
-/// side's `Running` names it.
-pub type ViewerOutages = Arc<AtomicU64>;
+pub type ViewerBindings = remote::viewer::Bindings<(), (), ViewerInput, (), ()>;
 
 /// What the bindings keep for the viewer's inputs, which the type of a side's `Running` names.
 pub type ViewerInput = Arc<Grip>;
@@ -41,10 +36,11 @@ const LEFT: &str = "the viewer left";
 pub enum Presence {
     /// There is no session, or nothing has been heard in it yet.
     Apart,
-    /// It was heard less than two seconds after it was last asked.
+    /// Portal has them connected. Once they no longer are, it takes the community's `idle_timeout_seconds`
+    /// or so to notice.
     Here,
-    /// Nothing has been heard for two seconds. The session goes on, and may come back.
-    Quiet,
+    /// Portal has noticed that the connection was lost, and is looking for the computer. The session goes on.
+    Lost,
 }
 
 /// The displays the computer has.
@@ -59,8 +55,9 @@ pub struct Displays {
 /// One session, by its number among those joined.
 struct Joined<S: Session> {
     number: u64,
-    /// How many outages have been noticed in it.
-    outages: ViewerOutages,
+    connection: Connection,
+    /// Notified once the computer says that it is ending the session.
+    leaving: Arc<Notify>,
     kinds: ViewerKinds<S>,
 }
 
@@ -68,7 +65,8 @@ impl<S: Session> Clone for Joined<S> {
     fn clone(&self) -> Self {
         Self {
             number: self.number,
-            outages: self.outages.clone(),
+            connection: self.connection.clone(),
+            leaving: self.leaving.clone(),
             kinds: self.kinds.clone(),
         }
     }
@@ -161,16 +159,6 @@ impl<S: Session> Viewer<S> {
     #[must_use]
     pub fn bindings() -> ViewerBindings {
         remote::viewer::Bindings {
-            alive: alive::Viewer::new(alive::ViewerSources {
-                context: Given::<ViewerOutages>::new(),
-                alive: |outages: Arc<ViewerOutages>, _| {
-                    stock::once(async move {
-                        sleep(HERE_EVERY).await;
-                        let outages = outages.load(Ordering::SeqCst);
-                        remote::Here { outages }.into()
-                    })
-                },
-            }),
             control: control::Viewer::new(),
             displays: displays::Viewer::new(),
             input: input::Viewer::new(input::ViewerSources {
@@ -178,25 +166,24 @@ impl<S: Session> Viewer<S> {
                 sending: |grip: Arc<Arc<Grip>>, _| Sender((*grip).clone()),
             }),
             layout: layout::Viewer::new(),
-            picture: picture::Viewer::new(),
+            picture: picture::Viewer::new(picture::ViewerSources {
+                context: Given::<()>::new(),
+                // Once the last picture has been taken.
+                drawn: |_, _| stock::once(async { picture::Drawn::Next }),
+            }),
         }
     }
 
-    /// Takes up a session, from what running its bindings gave, in place of the one before.
-    pub fn join(&self, kinds: ViewerKinds<S>) {
-        let (number, outages) = (next_number(), ViewerOutages::default());
-        self.sessions.send_replace(Some(Joined {
-            number,
-            outages: outages.clone(),
-            kinds: kinds.clone(),
-        }));
-        tokio::spawn(hear(
+    /// Takes up a session, from what running its bindings gave and its connection, in place of the one before.
+    pub fn join(&self, kinds: ViewerKinds<S>, connection: Connection) {
+        let joined = Joined {
+            number: next_number(),
+            connection,
+            leaving: Arc::default(),
             kinds,
-            number,
-            outages,
-            self.sessions.clone(),
-            self.presence.clone(),
-        ));
+        };
+        self.sessions.send_replace(Some(joined.clone()));
+        tokio::spawn(attend(joined, self.sessions.clone(), self.presence.clone()));
         self.look();
     }
 
@@ -229,7 +216,7 @@ impl<S: Session> Viewer<S> {
             };
             tokio::select! {
                 () = left(sessions, joined.number) => {}
-                () = follow(&joined.kinds, &displays) => {}
+                () = follow(&joined, &displays) => {}
             }
         });
     }
@@ -271,14 +258,14 @@ impl<S: Session> Viewer<S> {
         let joined = sessions.borrow().clone().ok_or(NotTaken::Apart)?;
         if let Some((session, grip)) = shared.take()
             && session == joined.number
-            && let Some(hands) = grip.join(&self.presence)
+            && let Some(hands) = grip.join()
         {
             *shared = Some((session, grip));
             return Ok(hands);
         }
         let (grip, hands) = tokio::select! {
             () = left(sessions.clone(), joined.number) => return Err(NotTaken::Apart),
-            taken = take(&joined.kinds, sessions, joined.number, &self.presence) => taken?,
+            taken = take(&joined, sessions) => taken?,
         };
         *shared = Some((joined.number, grip));
         Ok(hands)
@@ -358,6 +345,8 @@ fn ended(end: &End) -> Option<String> {
 pub enum NotTaken {
     /// There is no session with it, or it ended first.
     Apart,
+    /// The connection was lost before it answered. It can be asked again.
+    Lost,
     /// It refused, and said why.
     Refused(String),
 }
@@ -366,6 +355,7 @@ impl fmt::Display for NotTaken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Apart => f.write_str("there is no session with the computer"),
+            Self::Lost => f.write_str("the connection to the computer was lost"),
             Self::Refused(reason) => write!(f, "the computer refused: {reason}"),
         }
     }
@@ -383,59 +373,48 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().expect("nothing panics holding it")
 }
 
-/// Asks the computer whether it is there, and says how it answers, until the session is over.
-async fn hear<S: Session>(
-    kinds: ViewerKinds<S>,
-    number: u64,
-    outages: ViewerOutages,
+/// Says how one session's connection is, until it is over or left.
+async fn attend<S: Session>(
+    joined: Joined<S>,
     sessions: Arc<watch::Sender<Option<Joined<S>>>>,
     presence: Arc<watch::Sender<Presence>>,
 ) {
-    // Set under the session's lock, so that one session's news is never told of the next.
-    let tell = |now: Presence| {
-        let session = sessions.borrow();
-        if session
-            .as_ref()
-            .is_some_and(|joined| joined.number == number)
-        {
-            presence.send_if_modified(|before| std::mem::replace(before, now) != now);
-        }
-    };
-    tell(Presence::Apart);
-    let answering = async {
-        let opened = kinds
-            .alive
-            .open_awaited_when_room(remote::Here { outages: 0 }, outages.clone())
-            .await;
-        let Ok(answers) = opened else { return };
-        let mut answers = Open::new(&kinds, answers);
-        // The session is over once the conversation ends, or the computer says it is leaving.
-        loop {
-            let answer = match timeout(QUIET_AFTER, answers.next()).await {
-                Ok(answer) => answer,
-                Err(_) => {
-                    // Counted first, so that no picture is current once the outage is told.
-                    outages.fetch_add(1, Ordering::SeqCst);
-                    tell(Presence::Quiet);
-                    answers.next().await
-                }
+    let mine = |now: &Joined<S>| now.number == joined.number;
+    let following = async {
+        let mut link = joined.connection.link();
+        while link != Link::Over {
+            let now = if link == Link::Up {
+                Presence::Here
+            } else {
+                Presence::Lost
             };
-            match answer {
-                Ok(alive::Received::Heard) => tell(Presence::Here),
-                Ok(alive::Received::Leaving) | Err(_) => return,
+            // Told under the session's lock, so that one session's news is never told of the next.
+            {
+                let session = sessions.borrow();
+                if session.as_ref().is_some_and(mine) {
+                    presence.send_replace(now);
+                }
             }
+            link = joined.connection.changed_from(link).await;
         }
     };
     tokio::select! {
-        () = left(sessions.subscribe(), number) => return,
-        () = answering => {}
+        () = left(sessions.subscribe(), joined.number) => return,
+        () = joined.leaving.notified() => {}
+        () = following => {}
     }
-    tell(Presence::Apart);
-    sessions.send_if_modified(|now| now.take_if(|joined| joined.number == number).is_some());
+    sessions.send_if_modified(|now| {
+        let ended = now.take_if(|now| mine(now)).is_some();
+        if ended {
+            presence.send_replace(Presence::Apart);
+        }
+        ended
+    });
 }
 
 /// Keeps `displays` as the computer tells them.
-async fn follow<S: Session>(kinds: &ViewerKinds<S>, displays: &watch::Sender<Displays>) {
+async fn follow<S: Session>(joined: &Joined<S>, displays: &watch::Sender<Displays>) {
+    let kinds = &joined.kinds;
     // At its limit, the computer is already telling them.
     let Ok(answers) = kinds.displays.open_awaited(remote::Look, ()) else {
         return;
@@ -468,6 +447,7 @@ async fn follow<S: Session>(kinds: &ViewerKinds<S>, displays: &watch::Sender<Dis
             displays::Received::Gone(gone) => {
                 displays.send_modify(|displays| displays.refused = Some(gone.reason));
             }
+            displays::Received::Leaving => joined.leaving.notify_one(),
         }
     }
 }
@@ -476,11 +456,8 @@ async fn follow<S: Session>(kinds: &ViewerKinds<S>, displays: &watch::Sender<Dis
 #[derive(Clone, Default)]
 struct Seen {
     image: Option<Arc<Image>>,
-    /// Whether the computer is still sending it.
-    live: bool,
-    /// The outages noticed in its session, and those it has caught up with.
-    outages: ViewerOutages,
-    caught: u64,
+    /// The connection it is arriving over, and how many times that had been lost when it was asked for.
+    live: Option<(Connection, u64)>,
     ended: Option<String>,
 }
 
@@ -508,11 +485,12 @@ pub struct Latest {
 impl Picture {
     /// The latest of it.
     pub fn latest(&mut self) -> Latest {
-        let here = *self.presence.borrow_and_update() == Presence::Here;
+        self.presence.borrow_and_update();
         let seen = self.seen.borrow_and_update();
+        let live = seen.live.as_ref();
         Latest {
             image: seen.image.clone(),
-            current: here && seen.live && seen.outages.load(Ordering::SeqCst) == seen.caught,
+            current: live.is_some_and(|(connection, losses)| connection.unbroken_since(*losses)),
             ended: seen.ended.clone(),
         }
     }
@@ -546,7 +524,7 @@ async fn show<S: Session>(
                     () = left(sessions.clone(), joined.number) => None,
                     ended = receive(&joined, &display, &shared) => ended,
                 };
-                shared.send_modify(|seen| seen.live = false);
+                shared.send_modify(|seen| seen.live = None);
                 if let Some(why) = ended {
                     return why;
                 }
@@ -563,7 +541,7 @@ async fn show<S: Session>(
         if ended.is_some() || shared.receiver_count() == 0 {
             pictures.remove(&display);
             shared.send_modify(|seen| {
-                seen.live = false;
+                seen.live = None;
                 seen.ended = ended;
             });
             return;
@@ -577,21 +555,39 @@ async fn receive<S: Session>(
     display: &str,
     shared: &watch::Sender<Seen>,
 ) -> Option<String> {
-    let kinds = &joined.kinds;
-    shared.send_modify(|seen| {
-        seen.outages = joined.outages.clone();
-        seen.caught = joined.outages.load(Ordering::SeqCst);
-    });
+    let connection = &joined.connection;
+    loop {
+        let losses = connection.up().await?;
+        // A picture asked for before a loss may have been read long before it arrives, so it is let go, and
+        // asked for afresh.
+        tokio::select! {
+            () = connection.broken_since(losses) => {
+                shared.send_modify(|seen| seen.live = None);
+            }
+            ended = draw(joined, losses, display, shared) => return ended,
+        }
+    }
+}
+
+/// Receives a display for as long as the connection is up.
+async fn draw<S: Session>(
+    joined: &Joined<S>,
+    losses: u64,
+    display: &str,
+    shared: &watch::Sender<Seen>,
+) -> Option<String> {
     let show = remote::Show {
         display: display.to_owned(),
     };
-    let opened = kinds.picture.open_awaited_when_room(show, ()).await;
+    let opened = joined.kinds.picture.open_awaited_when_room(show, ()).await;
     let mut answers = match opened {
-        Ok(answers) => Open::new(kinds, answers),
+        Ok(answers) => Open::new(&joined.kinds, answers),
         Err(refusal) => return refused(&refusal),
     };
-    let mut drawing: Option<Arc<Image>> = None;
     let unreadable = || Some("the computer sent a picture that can't be read".to_owned());
+    // What arrives of a picture is drawn once it is whole: over the last, or over a new one of its size.
+    let mut sized: Option<Image> = None;
+    let mut tiles = Vec::new();
     loop {
         let sent = match answers.next().await {
             Ok(sent) => sent,
@@ -599,30 +595,43 @@ async fn receive<S: Session>(
         };
         match sent {
             picture::Received::Sized(size) => match Image::blank(size.width, size.height) {
-                Some(blank) => drawing = Some(Arc::new(blank)),
+                Some(blank) => {
+                    sized = Some(blank);
+                    tiles.clear();
+                }
                 None => return unreadable(),
             },
-            // Copied where someone still holds the last whole picture, so that they never see part of
-            // the next.
-            picture::Received::Tile(tile) => {
-                let drawn = drawing
-                    .as_mut()
-                    .is_some_and(|image| Arc::make_mut(image).draw(tile.x, tile.y, &tile.data));
-                if !drawn {
-                    return unreadable();
+            picture::Received::Tile(remote::Tile { x, y, data }) => {
+                let seen = shared.borrow();
+                let onto = sized.as_ref().or(seen.image.as_deref());
+                let pixels = onto
+                    .filter(|onto| tiles.len() < onto.tiles())
+                    .and_then(|onto| onto.inflate(x, y, &data));
+                drop(seen);
+                match pixels {
+                    Some(pixels) => tiles.push((x, y, pixels)),
+                    None => return unreadable(),
                 }
             }
-            picture::Received::Drawn => {
-                shared.send_modify(|seen| {
-                    seen.image.clone_from(&drawing);
-                    seen.live = true;
-                });
-            }
-            picture::Received::Caught(caught) => {
-                shared.send_modify(|seen| seen.caught = caught.outages);
-            }
+            picture::Received::Drawn => shared.send_modify(|seen| {
+                if let Some(blank) = sized.take() {
+                    seen.image = Some(Arc::new(blank));
+                }
+                if let Some(image) = &mut seen.image {
+                    // It is copied only where someone still holds the last one.
+                    let image = Arc::make_mut(image);
+                    for (x, y, pixels) in tiles.drain(..) {
+                        image.draw(x, y, &pixels);
+                    }
+                }
+                seen.live = Some((joined.connection.clone(), losses));
+            }),
             picture::Received::Refused(no) => return Some(no.reason),
             picture::Received::Gone(gone) => return Some(gone.reason),
+            picture::Received::Leaving => {
+                joined.leaving.notify_one();
+                return None;
+            }
         }
     }
 }
@@ -695,7 +704,7 @@ impl Queue {
 
 impl Grip {
     /// A new user of it, unless it is over.
-    fn join(self: &Arc<Self>, presence: &watch::Sender<Presence>) -> Option<Hands> {
+    fn join(self: &Arc<Self>) -> Option<Hands> {
         let mut queue = locked(&self.queue);
         if queue.closed {
             return None;
@@ -706,7 +715,6 @@ impl Grip {
         Some(Hands {
             grip: self.clone(),
             user,
-            presence: presence.subscribe(),
         })
     }
 
@@ -731,11 +739,11 @@ impl Grip {
 
 /// Takes control over one session, with its first user.
 async fn take<S: Session>(
-    kinds: &ViewerKinds<S>,
+    joined: &Joined<S>,
     sessions: Sessions<S>,
-    session: u64,
-    presence: &watch::Sender<Presence>,
 ) -> Result<(Arc<Grip>, Hands), NotTaken> {
+    let (kinds, connection, session) = (&joined.kinds, joined.connection.clone(), joined.number);
+    let losses = connection.up().await.ok_or(NotTaken::Apart)?;
     // The shown side takes one at a time, and tells one's inputs from another's by its number.
     let number = next_number();
     let opened = kinds
@@ -743,7 +751,11 @@ async fn take<S: Session>(
         .open_awaited_when_room(remote::Control { number }, ())
         .await;
     let mut answers = Open::new(kinds, opened.map_err(|_| NotTaken::Apart)?);
-    match answers.next().await {
+    let answer = tokio::select! {
+        () = connection.broken_since(losses) => return Err(NotTaken::Lost),
+        answer = answers.next() => answer,
+    };
+    match answer {
         Ok(control::Received::Taking) => {}
         Ok(control::Received::Refused(no)) => return Err(NotTaken::Refused(no.reason)),
         _ => return Err(NotTaken::Apart),
@@ -758,7 +770,7 @@ async fn take<S: Session>(
         .open_when_room(remote::Begin { number }, grip.clone())
         .await
         .map_err(|_| NotTaken::Apart)?;
-    let hands = grip.join(presence).expect("just made");
+    let hands = grip.join().expect("just made");
     let (kinds, held) = (kinds.clone(), grip.clone());
     tokio::spawn(async move {
         let following = async {
@@ -775,19 +787,14 @@ async fn take<S: Session>(
         };
         let why = tokio::select! {
             () = left(sessions, session) => LEFT.to_owned(),
+            () = connection.broken_since(losses) => "the connection was lost".to_owned(),
             why = following => why,
         };
         held.stop(&why);
         // What is still on its way would be ignored.
         cancel(&kinds, inputs);
     });
-    // Until it is heard, nothing would be sent.
-    let mut heard = presence.subscribe();
-    let mut progress = grip.progress.subscribe();
-    tokio::select! {
-        _ = heard.wait_for(|now| *now == Presence::Here) => Ok((grip, hands)),
-        _ = progress.wait_for(|now| now.stopped.is_some()) => Err(NotTaken::Apart),
-    }
+    Ok((grip, hands))
 }
 
 /// Sends what is in a grip's queue.
@@ -814,6 +821,7 @@ impl Source<input::Sending> for Sender {
 
 fn said(input: Input) -> input::Sending {
     match input {
+        Input::Tap { .. } => unreachable!("queued as a key pressed and let go"),
         Input::Key { code, down } => remote::Key { code, down }.into(),
         Input::Text(text) => remote::Text { text }.into(),
         Input::Move(at) => remote::Move {
@@ -844,29 +852,24 @@ fn said(input: Input) -> input::Sending {
 /// One user's hold on the computer's keyboard and pointer, such as a person at a page, or a script.
 ///
 /// Dropping it releases what it holds down that no other user does. An application whose user is reached
-/// over a connection, such as a page's, drops it when that connection goes quiet.
+/// over a connection of its own, such as a page's, drops it when that connection goes.
 pub struct Hands {
     grip: Arc<Grip>,
     user: u64,
-    presence: watch::Receiver<Presence>,
 }
 
 /// Why an input was not sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotSent {
-    /// The computer can't be reached for now. What is done meanwhile would be done to a picture that is
-    /// out of date, so it is dropped, except that keys and buttons can be released.
-    Quiet,
     /// It is somewhere on a display whose name is longer than any display's, 256 bytes.
     NoSuchDisplay,
-    /// The computer stopped taking inputs, and why. [`Viewer::hands`] asks again.
+    /// The computer stopped taking inputs or the connection was lost, and why. [`Viewer::hands`] asks again.
     Stopped(String),
 }
 
 impl fmt::Display for NotSent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Quiet => f.write_str("the computer can't be reached for now"),
             Self::NoSuchDisplay => f.write_str("the computer has no such display"),
             Self::Stopped(why) => write!(f, "the computer stopped taking input: {why}"),
         }
@@ -886,17 +889,12 @@ impl Hands {
             return Err(NotSent::NoSuchDisplay);
         }
         let holds = input.holds();
-        let releases = matches!(holds, Some((_, false)));
-        let here = *self.presence.borrow() == Presence::Here;
         let mut queue = locked(&self.grip.queue);
         if queue.closed {
             drop(queue);
             let progress = self.grip.progress.borrow();
             let why = progress.stopped.clone().unwrap_or_default();
             return Err(NotSent::Stopped(why));
-        }
-        if !here && !releases {
-            return Err(NotSent::Quiet);
         }
         match (holds, input) {
             (Some((held, true)), input) => {
@@ -907,6 +905,13 @@ impl Hands {
                 }
             }
             (Some((held, false)), input) => queue.let_go(self.user, held, Some(input)),
+            (None, Input::Tap { code }) => {
+                // One that someone holds is down already.
+                if queue.holders(Held::Key(code)) == 0 {
+                    queue.put(Input::Key { code, down: true });
+                    queue.put(Input::Key { code, down: false });
+                }
+            }
             (None, Input::Text(text)) => {
                 let mut rest = text.as_str();
                 while !rest.is_empty() {

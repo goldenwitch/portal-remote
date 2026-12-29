@@ -16,8 +16,8 @@ use contracts_portal::memory::{self, Memory};
 use contracts_portal::{Ended, Session, Stream};
 use portal::NotStarted;
 use portal_remote::{
-    Capture, Display, Image, Input, Latest, Layout, Picture, Sharing, System, Viewer, ViewerInput,
-    ViewerOutages, remote, shown,
+    Capture, Connection, Display, Image, Input, Latest, Layout, Link, Picture, Sharing, System,
+    Viewer, ViewerInput, remote, shown,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -29,6 +29,8 @@ pub struct Computer {
     done: Mutex<Vec<Input>>,
     /// How many times a display has been opened.
     pub opened: AtomicUsize,
+    /// How many times one has been read.
+    pub read: Arc<AtomicUsize>,
     pub layout: Mutex<Option<Layout>>,
     /// How long typing takes.
     pub typing: Mutex<Duration>,
@@ -42,6 +44,7 @@ impl Computer {
             screens: Mutex::default(),
             done: Mutex::default(),
             opened: AtomicUsize::new(0),
+            read: Arc::default(),
             layout: Mutex::new(None),
             typing: Mutex::default(),
         };
@@ -61,6 +64,12 @@ impl Computer {
     /// Unplugs `display`.
     pub fn unplug(&self, display: &str) {
         self.screens.lock().unwrap().remove(display);
+    }
+
+    /// How many displays are being read.
+    pub fn reading(&self) -> usize {
+        let screens = self.screens.lock().unwrap();
+        screens.values().map(watch::Sender::receiver_count).sum()
     }
 
     /// What has been done since this was last asked.
@@ -100,7 +109,7 @@ impl System for Computer {
         let screen = screens
             .get(display)
             .ok_or_else(|| format!("there is no display {display}"))?;
-        let mut reading = Reading(screen.subscribe());
+        let mut reading = Reading(screen.subscribe(), self.read.clone());
         reading.0.mark_changed();
         Ok(reading)
     }
@@ -128,12 +137,13 @@ impl System for Computer {
     }
 }
 
-pub struct Reading(watch::Receiver<Image>);
+pub struct Reading(watch::Receiver<Image>, Arc<AtomicUsize>);
 
 impl Capture for Reading {
     async fn next(&mut self) -> Result<Image, String> {
         let changed = self.0.changed().await;
         changed.map_err(|_| "the display was unplugged".to_owned())?;
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.borrow_and_update().clone())
     }
 }
@@ -253,10 +263,49 @@ impl AsyncWrite for Thread {
 pub struct Shared {
     pub sharing: Sharing,
     /// Whether the connection carries anything.
-    pub up: watch::Sender<bool>,
-    pub handle: Memory,
-    pub viewing: remote::viewer::Running<Line, ViewerOutages, (), (), ViewerInput, (), ()>,
+    up: watch::Sender<bool>,
+    /// What Portal says of the connection, to the viewer and to the computer shown.
+    links: [watch::Sender<(Link, u64)>; 2],
+    handle: Memory,
+    pub viewing: remote::viewer::Running<Line, (), (), ViewerInput, (), ()>,
     pub showing: remote::shown::Running<Line>,
+}
+
+impl Shared {
+    /// Loses the connection, before anyone has noticed.
+    pub fn cut(&self) {
+        self.up.send_replace(false);
+    }
+
+    /// Has the viewer's Portal notice that the connection is lost.
+    pub fn viewer_notices(&self) {
+        notice(&self.links[0]);
+    }
+
+    /// Has the Portal of the computer shown notice it.
+    pub fn shown_notices(&self) {
+        notice(&self.links[1]);
+    }
+
+    /// The connection is back, for each side.
+    pub fn mend(&self) {
+        self.up.send_replace(true);
+        for link in &self.links {
+            link.send_modify(|now| now.0 = Link::Up);
+        }
+    }
+
+    /// Ends the session, as where Portal gives up.
+    pub fn end(&self) {
+        memory::lose(&self.handle);
+        for link in &self.links {
+            link.send_modify(|now| now.0 = Link::Over);
+        }
+    }
+}
+
+fn notice(link: &watch::Sender<(Link, u64)>) {
+    link.send_modify(|now| *now = (Link::Lost, now.1 + 1));
 }
 
 /// Starts a session for `viewer` with `computer`, which has not let it in yet.
@@ -277,15 +326,18 @@ pub async fn session(viewer: &Viewer<Line>, computer: &Arc<Computer>) -> Shared 
     } else {
         (one, zero)
     };
-    let (bindings, sharing) = shown(computer.clone());
+    let (viewer_link, to_viewer) = Connection::new();
+    let (shown_link, to_shown) = Connection::new();
+    let (bindings, sharing) = shown(computer.clone(), to_shown);
     let showing = bindings.run(showing).expect("the shown side's bindings");
     let viewing = Viewer::<Line>::bindings()
         .run(viewing)
         .expect("the viewer's bindings");
-    viewer.join(viewing.kinds());
+    viewer.join(viewing.kinds(), to_viewer);
     Shared {
         sharing,
         up,
+        links: [viewer_link, shown_link],
         handle,
         viewing,
         showing,
