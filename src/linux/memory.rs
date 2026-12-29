@@ -66,7 +66,7 @@ fn by_process(way: Way, map: &Mmap, first: usize) -> Option<Vec<u8>> {
     /// Far more than it uses, with room for the kernel to say that a signal came.
     const STACK: usize = 1 << 16;
     // It has the memory, descriptors and folder of this program, which waits for it. No signal says that it ended,
-    // and no one who waits for any other process is told of it.
+    // and no one who waits for any process as is usual is told of it.
     const SHARES: libc::c_int =
         libc::CLONE_VM | libc::CLONE_VFORK | libc::CLONE_FILES | libc::CLONE_FS;
     let before = first % WIDEST;
@@ -81,7 +81,7 @@ fn by_process(way: Way, map: &Mmap, first: usize) -> Option<Vec<u8>> {
         is_done: AtomicBool::new(false),
     };
     // SAFETY: this thread waits until the process has ended, so all that is borrowed outlives it, and it has this
-    // thread's own memory to itself. It starts with every signal kept from it, so none of the program's handlers
+    // thread's own memory to itself. It starts with every signal that a program can handle kept from it, so none of the program's handlers
     // runs in it, and this thread gets its own back after.
     #[allow(unsafe_code)]
     unsafe {
@@ -116,6 +116,8 @@ extern "C" fn read(job: *mut libc::c_void) -> libc::c_int {
     // signal that it isn't. What becomes of signals is each process's own.
     #[allow(unsafe_code)]
     unsafe {
+        // It would else have the program's descriptors for a while after that was ended.
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         let mut gone = MaybeUninit::uninit();
         libc::sigemptyset(gone.as_mut_ptr());
         for signal in [libc::SIGBUS, libc::SIGSEGV] {
