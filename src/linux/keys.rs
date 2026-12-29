@@ -2,9 +2,8 @@
 //! Which of Linux's keys a USB usage is, and which keys type a character.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
 
 /// Linux's key for each usage of USB's keyboard page from `0x04`, letter A, to `0x73`, F24.
 const FROM_A: [u16; 112] = [
@@ -89,14 +88,18 @@ pub struct Typing {
 /// # Errors
 ///
 /// Why the text could come out as something else.
-pub fn layout(lock: &mut Lock) -> Result<HashMap<char, Typing>, String> {
+pub fn layout() -> Result<HashMap<char, Typing>, String> {
     let console = File::open("/dev/tty0").map_err(|_| "this computer has no console".to_owned())?;
     if !types_text(&console) {
+        return Err("a program has taken the keyboard over from the console".to_owned());
+    }
+    if switches(&console) {
         return Err(
-            "a desktop is running, which doesn't say how its keyboard is laid out".to_owned(),
+            "this computer's keyboard layout has a key that switches it to another, and doesn't say which is on"
+                .to_owned(),
         );
     }
-    let locked = lock.now(&console)?;
+    let caps_lock = caps_lock(&console);
     let typing = |held, key| Typing { held, key };
     let mut typed = HashMap::from([('\n', typing(vec![], 28)), ('\t', typing(vec![], 15))]);
     let keys: BTreeSet<u16> = all().collect();
@@ -105,13 +108,16 @@ pub fn layout(lock: &mut Lock) -> Result<HashMap<char, Typing>, String> {
             if !keys.contains(&key.into()) {
                 continue;
             }
-            let entry = entry(&console, table ^ locked.table, key);
-            let Some((character, is_letter)) = entry.and_then(character) else {
+            // As the kernel does it: with Caps Lock on, a letter is taken from the table with Shift the other way.
+            let typed_by = |table| entry(&console, table, key).and_then(character);
+            let character = match typed_by(table) {
+                Some((_, true)) if caps_lock => typed_by(table ^ 1),
+                other => other,
+            };
+            let Some((character, _)) = character else {
                 continue;
             };
-            // Caps Lock does to a letter what Shift does, so with it on, Shift is the other way round.
-            let shifted = (table & 1 != 0) != (is_letter && locked.letters);
-            let shift = shifted.then_some(SHIFT);
+            let shift = (table & 1 != 0).then_some(SHIFT);
             let alt_gr = (table & 2 != 0).then_some(ALT_GR);
             typed
                 .entry(character)
@@ -121,7 +127,18 @@ pub fn layout(lock: &mut Lock) -> Result<HashMap<char, Typing>, String> {
     Ok(typed)
 }
 
-/// Whether the console makes text of what is typed. A desktop has it leave the keyboard alone.
+/// Whether a key of the layout switches to other tables until it is pressed again, or for the next key. Which are on
+/// can't be asked.
+fn switches(console: &File) -> bool {
+    /// `KT_LOCK` and `KT_SLOCK`, from the kernel's `linux/keyboard.h`.
+    const SWITCHES: [u16; 2] = [10, 12];
+    let keys = |table| (1..128u8).filter_map(move |key| entry(console, table, key));
+    (0..16)
+        .flat_map(keys)
+        .any(|entry| SWITCHES.contains(&(entry >> 8)))
+}
+
+/// Whether the console makes text of what is typed. A program can have it leave the keyboard alone.
 fn types_text(console: &File) -> bool {
     /// `KDGKBMODE`, and `K_XLATE` and `K_UNICODE`, from the kernel's `linux/kd.h`.
     const GET_MODE: libc::Ioctl = 0x4b44;
@@ -133,112 +150,7 @@ fn types_text(console: &File) -> bool {
     asked == 0 && TEXT.contains(&mode)
 }
 
-/// What Caps Lock does to the next key, now.
-#[derive(Default)]
-struct Locked {
-    /// Letters come out as with Shift.
-    letters: bool,
-    /// What the layout's table is changed by.
-    table: u8,
-}
-
-/// Reads whether Caps Lock is on.
-#[derive(Default)]
-pub struct Lock {
-    /// Made when a layout needs it.
-    light: Option<Light>,
-}
-
-impl Lock {
-    fn now(&mut self, console: &File) -> Result<Locked, String> {
-        const CAPS_LOCK: u8 = 58;
-        /// Caps Lock itself, and left Control's lock: `K_CAPS` and `K_CTRLLLOCK`, from `linux/keyboard.h`.
-        const ITSELF: u16 = 0x0207;
-        const BY_CONTROL: u16 = 0x0a06;
-        const LOCKS: std::ops::RangeInclusive<u16> = 0x0a00..=0x0aff;
-        let mut locked = Locked::default();
-        match entry(console, 0, CAPS_LOCK) {
-            Some(ITSELF) => locked.letters = caps_lock(console),
-            // Debian's layouts for languages with letters past ASCII have a table for Caps Lock, chosen by this lock.
-            // No one is told of it but the lights on keyboards.
-            Some(BY_CONTROL) => {
-                let light = match &self.light {
-                    Some(light) => light,
-                    None => self.light.insert(Light::new().ok_or_else(unknown)?),
-                };
-                if light.is_on().ok_or_else(unknown)? {
-                    locked.table = 1 << (BY_CONTROL & 0xff);
-                }
-            }
-            Some(other) if LOCKS.contains(&other) => return Err(unknown()),
-            // The key does something else, so nothing is locked.
-            _ => {}
-        }
-        Ok(locked)
-    }
-}
-
-fn unknown() -> String {
-    "this computer doesn't say whether Caps Lock is on, so none of the text was typed".to_owned()
-}
-
-/// A keyboard with nothing but a light, which is on while left Control's lock is.
-struct Light {
-    /// It is there for as long as this is open.
-    _device: File,
-    /// The light, in `/sys`.
-    light: PathBuf,
-}
-
-impl Light {
-    fn new() -> Option<Self> {
-        /// What makes a device, from the kernel's `linux/uinput.h`, and the kind and number of the light.
-        const SET_KIND: libc::Ioctl = 0x4004_5564;
-        const SET_LIGHT: libc::Ioctl = 0x4004_5569;
-        const SET_UP: libc::Ioctl = 0x405c_5503;
-        const CREATE: libc::Ioctl = 0x5501;
-        const NAME: libc::Ioctl = 0x8040_552c_u32 as libc::Ioctl;
-        const LIGHTS: libc::c_ulong = 0x11;
-        const CAPS_LOCK: libc::c_ulong = 1;
-        let mut open = File::options();
-        let device = open.read(true).write(true).open("/dev/uinput").ok()?;
-        // `uinput_setup`: four numbers for what it is, its name, and one more.
-        let mut set_up = [0u8; 92];
-        set_up[8..27].copy_from_slice(b"Portal Remote light");
-        let mut name = [0u8; 64];
-        // SAFETY: the kernel reads `uinput_setup`'s 92 bytes and writes at most 64 of the name, all of which outlive
-        // the calls. The others are given numbers.
-        #[allow(unsafe_code)]
-        let made = unsafe {
-            let device = device.as_raw_fd();
-            libc::ioctl(device, SET_KIND, LIGHTS) == 0
-                && libc::ioctl(device, SET_LIGHT, CAPS_LOCK) == 0
-                && libc::ioctl(device, SET_UP, set_up.as_ptr()) == 0
-                && libc::ioctl(device, CREATE) == 0
-                && libc::ioctl(device, NAME, name.as_mut_ptr()) >= 0
-        };
-        let name = made.then(|| name.split(|byte| *byte == 0).next())??;
-        let name = std::str::from_utf8(name).ok()?;
-        Some(Self {
-            _device: device,
-            light: Path::new("/sys/class/leds").join(format!("{name}::capslock")),
-        })
-    }
-
-    /// Whether it is on, or none where this computer has no lights for keyboards.
-    fn is_on(&self) -> Option<bool> {
-        const FOLLOWS: &str = "kbd-ctrlllock";
-        let trigger = self.light.join("trigger");
-        let follows = fs::read_to_string(&trigger).ok()?;
-        if !follows.contains(&format!("[{FOLLOWS}]")) {
-            fs::write(&trigger, FOLLOWS).ok()?;
-        }
-        let bright = fs::read_to_string(self.light.join("brightness")).ok()?;
-        Some(bright.trim() != "0")
-    }
-}
-
-/// Whether Caps Lock is on, where the console keeps it itself.
+/// Whether Caps Lock is on.
 fn caps_lock(console: &File) -> bool {
     /// `KDGKBLED`, and `K_CAPSLOCK` in what it gives, from the kernel's `linux/kd.h`.
     const GET_LOCKS: libc::Ioctl = 0x4b64;
@@ -250,7 +162,7 @@ fn caps_lock(console: &File) -> bool {
     asked == 0 && locks & CAPS_LOCK != 0
 }
 
-/// What a key does on the console, with what `table` stands for held: 1 is Shift, 2 AltGr, and 64 left Control.
+/// What a key does on the console, with what `table` stands for held: 1 is Shift and 2 AltGr.
 fn entry(console: &File, table: u8, key: u8) -> Option<u16> {
     /// `KDGKBENT` and what it fills in, from the kernel's `linux/kd.h`.
     const GET_ENTRY: libc::Ioctl = 0x4b46;

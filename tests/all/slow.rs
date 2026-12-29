@@ -71,44 +71,32 @@ async fn a_release_not_done_can_be_done_again() {
     );
 }
 
-async fn idle_ish() {
-    for _ in 0..200 {
-        tokio::task::yield_now().await;
-    }
-}
-
-/// `users` do `what` every `every` for a minute, with `latency` each way. When one is refused, and the longest an
+/// Does `what` every `every` for a minute, with `latency` each way. When an input is refused, and the longest an
 /// input took.
 async fn slow(
-    users: usize,
     latency: u64,
     every: u64,
-    what: impl Fn(usize, u64) -> Vec<Input>,
+    what: impl Fn(u64) -> Vec<Input>,
 ) -> (Option<Duration>, Duration) {
     LATENCY.set(ms(latency));
     let (viewer, _computer, _shared) = let_in().await;
-    let mut hands = Vec::new();
-    for _ in 0..users {
-        hands.push(viewer.hands().await.unwrap());
-    }
+    let hands = viewer.hands().await.unwrap();
     let start = Instant::now();
     let worst = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
     for tick in 0..60_000 / every {
-        for (user, hands) in hands.iter().enumerate() {
-            for input in what(user, tick) {
-                match hands.send(input) {
-                    Ok(arrival) => {
-                        let (worst, sent) = (worst.clone(), Instant::now());
-                        tokio::spawn(async move {
-                            if arrival.arrived().await.is_ok() {
-                                let mut worst = worst.lock().unwrap();
-                                *worst = sent.elapsed().max(*worst);
-                            }
-                        });
-                    }
-                    Err(NotSent::Behind) => return (Some(start.elapsed()), *worst.lock().unwrap()),
-                    Err(other) => panic!("{other:?}"),
+        for input in what(tick) {
+            match hands.send(input) {
+                Ok(arrival) => {
+                    let (worst, sent) = (worst.clone(), Instant::now());
+                    tokio::spawn(async move {
+                        if arrival.arrived().await.is_ok() {
+                            let mut worst = worst.lock().unwrap();
+                            *worst = sent.elapsed().max(*worst);
+                        }
+                    });
                 }
+                Err(NotSent::Behind) => return (Some(start.elapsed()), *worst.lock().unwrap()),
+                Err(other) => panic!("{other:?}"),
             }
         }
         tokio::time::sleep(ms(every)).await;
@@ -118,7 +106,7 @@ async fn slow(
 
 async fn typing_and_moving(latency: u64) {
     // A move 125 times a second and 10 keys a second.
-    let it = slow(1, latency, 8, |_, tick| {
+    let it = slow(latency, 8, |tick| {
         let mut all = vec![Input::Move(at(tick % 90))];
         if tick % 12 == 0 {
             all.push(Input::Tap { code: 4 });
@@ -137,29 +125,9 @@ async fn slow_one_person_types_and_moves_300() {
     typing_and_moving(300).await
 }
 
-async fn two_move(latency: u64) {
-    let it = slow(2, latency, 16, |user, tick| {
-        vec![Input::Move(at((tick + user as u64) % 90))]
-    })
-    .await;
-    assert!(it.0.is_none() && it.1 < ms(latency * 6), "{it:?}");
-}
-#[tokio::test(start_paused = true)]
-async fn slow_two_people_move_100() {
-    two_move(100).await
-}
-#[tokio::test(start_paused = true)]
-async fn slow_two_people_move_300() {
-    two_move(300).await
-}
-#[tokio::test(start_paused = true)]
-async fn slow_two_people_move_500() {
-    two_move(500).await
-}
-
 #[tokio::test(start_paused = true)]
 async fn slow_one_person_scrolls() {
-    let it = slow(1, 300, 8, |_, _| {
+    let it = slow(300, 8, |_| {
         vec![Input::Scroll {
             at: at(1),
             across: 0,
@@ -170,57 +138,7 @@ async fn slow_one_person_scrolls() {
     assert!(it.0.is_none(), "{it:?}");
 }
 
-/// A script that has left keeps the next user waiting for all it had queued.
-#[tokio::test(start_paused = true)]
-async fn what_a_user_who_left_had_waiting_does_not_keep_others_out() {
-    let (viewer, computer, _shared) = let_in().await;
-    *computer.typing.lock().unwrap() = Duration::from_secs(60);
-    let script = within(viewer.hands()).await.unwrap();
-    while script.send(Input::Text("a".repeat(1000))).is_ok() {}
-    drop(script);
-    let start = Instant::now();
-    let person = viewer.hands().await;
-    assert!(person.is_ok());
-    assert!(
-        start.elapsed() < Duration::from_secs(120),
-        "{:?}",
-        start.elapsed()
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_scripts_backlog_does_not_refuse_a_person() {
-    let (viewer, _computer, _shared) = let_in().await;
-    let person = within(viewer.hands()).await.unwrap();
-    let script = within(viewer.hands()).await.unwrap();
-    // Nothing is slow: the script sends all it can at once.
-    while script.send(Input::Tap { code: 5 }).is_ok() {}
-    let got = [
-        key(0xe0, true),
-        key(4, true),
-        Input::Move(at(1)),
-        left(1, true),
-    ]
-    .map(|input| person.send(input).err());
-    assert_eq!(got, [None, None, None, None]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_scripts_text_does_not_refuse_a_person() {
-    let (viewer, computer, _shared) = let_in().await;
-    *computer.typing.lock().unwrap() = ms(10_000);
-    let person = within(viewer.hands()).await.unwrap();
-    let script = within(viewer.hands()).await.unwrap();
-    let text = Input::Text("a".repeat(65536));
-    let mut sent = 0;
-    while script.send(text.clone()).is_ok() {
-        sent += 1;
-        idle_ish().await;
-    }
-    assert_eq!(person.send(key(4, true)).err(), None, "after {sent} texts");
-}
-
-/// Users at random; what each is told must match what was done, and nothing is down at the end.
+/// Inputs at random: what is told of each must match what was done, and nothing is down at the end.
 #[tokio::test(start_paused = true)]
 async fn fuzz() {
     use portal_remote::Unarrived;
@@ -235,13 +153,9 @@ async fn fuzz() {
         };
         LATENCY.set(ms(pick(3) * 40));
         let (viewer, computer, shared) = let_in().await;
-        let mut hands = Vec::new();
-        for _ in 0..3 {
-            hands.push(viewer.hands().await.unwrap());
-        }
+        let mut hands = viewer.hands().await.unwrap();
         let mut told = Vec::new();
         for id in 0..150u64 {
-            let user = pick(3) as usize;
             let off = if pick(4) == 0 { 5000 } else { 0 };
             let x = off + id;
             let input = match pick(9) {
@@ -257,11 +171,12 @@ async fn fuzz() {
                 7 => key(4 + pick(2), pick(2) == 0),
                 _ => Input::Tap { code: 4 },
             };
-            if let Ok(arrival) = hands[user].send(input.clone()) {
+            if let Ok(arrival) = hands.send(input.clone()) {
                 told.push((input, arrival));
             }
             if pick(40) == 0 {
-                hands[user] = viewer.hands().await.unwrap();
+                drop(hands);
+                hands = viewer.hands().await.unwrap();
             }
             if pick(3) == 0 {
                 tokio::time::sleep(ms(pick(60))).await;
@@ -295,37 +210,17 @@ async fn fuzz() {
         }
         let mut down = BTreeSet::new();
         for input in &done {
-            match input {
-                Input::Key { code, down: true } => {
-                    assert!(down.insert(*code), "{seed} twice {code}")
-                }
-                Input::Key { code, down: false } => drop(down.remove(code)),
-                Input::Button { down: true, .. } => assert!(down.insert(1000), "{seed} twice"),
-                Input::Button { down: false, .. } => drop(down.remove(&1000)),
-                _ => {}
+            let (held, is_down) = match input {
+                Input::Key { code, down } => (*code, *down),
+                Input::Button { down, .. } => (1000, *down),
+                _ => continue,
+            };
+            if is_down {
+                down.insert(held);
+            } else {
+                down.remove(&held);
             }
         }
         assert!(down.is_empty(), "{seed}: left down {down:?}");
     }
-}
-
-/// One who comes while the last of what a user who left sent is being done joins at once, and is then not alone in
-/// being counted: what is held is let go of in its turn.
-#[tokio::test(start_paused = true)]
-async fn hands_can_be_had_while_what_another_left_is_done() {
-    let (viewer, computer, _shared) = let_in().await;
-    *computer.typing.lock().unwrap() = Duration::from_secs(60);
-    let script = within(viewer.hands()).await.unwrap();
-    script.send(key(0xe1, true)).unwrap();
-    script.send(Input::Text("one".to_owned())).unwrap();
-    drop(script);
-    idle().await;
-    let start = Instant::now();
-    let person = viewer.hands().await.unwrap();
-    assert_eq!(start.elapsed(), Duration::ZERO);
-    let pressed = person.send(key(4, true)).unwrap();
-    pressed.arrived().await.unwrap();
-    let text = Input::Text("one".to_owned());
-    let did = [key(0xe1, true), text, key(0xe1, false), key(4, true)];
-    assert_eq!(computer.done(), did);
 }

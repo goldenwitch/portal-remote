@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: BUSL-1.1
-//! A Linux computer with no desktop, or with one that shares nothing: its displays are read from the
-//! kernel, and its keys pressed by a keyboard and a pointer made for it. It needs root.
+//! A Linux computer that shows its console, such as Portal Rescue's: its displays are read from the kernel, and its
+//! keys pressed by a keyboard and a pointer made for it. It needs root.
 //!
-//! No one way reads every display, so there are several, and each display is read by the first that can:
+//! No one way reads every display, so there are two, and each display is read by the first that can:
 //!
-//! - **KMS** (`kms.rs`) reads what a graphics driver is showing, whichever program drew it, with its layout.
-//!   A computer that started by UEFI has a driver for this even where none knows its graphics card.
-//! - **A framebuffer device** (`fbdev.rs`) is all there is of a display whose driver has no KMS. Of one that has,
-//!   it is the text console's own memory, and is read where the driver's can't be. Either way it is read only
-//!   while the console is what is shown: a program that takes the display over can draw elsewhere, and the device
-//!   goes on giving the console that no one sees.
+//! - **KMS** (`kms.rs`) reads what a graphics driver is showing, with its layout. A computer that started by UEFI has
+//!   a driver for this even where none knows its graphics card.
+//! - **A framebuffer device** (`fbdev.rs`) is all there is of a display whose driver has no KMS. Of one that has, it
+//!   is the console's own memory, and is read where the driver's can't be while the console is what is shown.
 //!
-//! Text is typed on the console only. A desktop has a keyboard layout of its own, which it doesn't tell, so text
-//! could come out as something else, and is refused. Keys can be pressed there.
+//! It is not for a desktop. One can draw where neither way sees it, and doesn't tell how its keyboard is laid out or
+//! where its displays lie. A desktop is to have a [`System`] that asks the desktop.
 
 mod fbdev;
 mod keys;
@@ -39,8 +37,8 @@ const AGAIN: Duration = Duration::from_millis(50);
 /// How often the displays are looked for.
 const LOOK: Duration = Duration::from_secs(1);
 
-/// How many times in a row a display is found to show nothing before the viewer is shown that. A desktop that
-/// is starting shows nothing for a moment.
+/// How many times in a row a display is found to show nothing before the viewer is shown that. A program that
+/// takes it over shows nothing for a moment.
 const MOMENT: u32 = 20;
 
 /// The displays, keyboard and pointer of this computer.
@@ -85,8 +83,6 @@ impl Linux {
 struct Screens {
     cards: kms::Cards,
     displays: watch::Sender<Vec<Display>>,
-    /// The pictures that the console was last seen on.
-    console: Mutex<Vec<(u64, u32)>>,
     /// How the pointer is put on each display that it can be, by the display's name.
     aims: Mutex<HashMap<String, Aim>>,
     /// The layouts a person has corrected, by the display's name.
@@ -108,12 +104,8 @@ impl Screens {
                 fbdev::draw_console();
             }
             hardware.extend(seen.hardware);
-            found.extend(seen.card.iter().flat_map(|card| card.displays()));
+            found.extend(seen.shown);
             others.extend(seen.dark);
-        }
-        if fbdev::console_is_shown() {
-            let pictures = found.iter().filter_map(|found| Some(found.place?.picture));
-            *locked(&self.console) = pictures.collect();
         }
         for device in fbdev::devices() {
             hardware.extend(device.hardware().map(Path::to_owned));
@@ -138,16 +130,10 @@ impl Screens {
 
     /// What `display` shows, by the first way that can read it.
     fn read(&self, display: &str) -> Result<Raw, NotRead> {
-        let text = fbdev::console_is_shown();
         if let Some(card) = self.cards.open().iter().find(|card| card.has(display)) {
-            let console = if text {
-                Vec::new()
-            } else {
-                locked(&self.console).clone()
-            };
-            return card.read(display, &console).or_else(|not| match &not {
+            return card.read(display).or_else(|not| match &not {
                 // The console is on the card's only display, whose memory can't be read.
-                NotRead::Unreadable { alone: true, .. } if text => {
+                NotRead::Unreadable { alone: true, .. } if fbdev::console_is_shown() => {
                     let hardware = card.hardware.as_deref();
                     let console = fbdev::devices().into_iter().find(|fb| fb.is_of(hardware));
                     console.and_then(|fb| fb.read(None).ok()).ok_or(not)
@@ -159,9 +145,6 @@ impl Screens {
             return Err(NotRead::Nothing);
         }
         let device = own_device(display).ok_or(NotRead::Unplugged)?;
-        if !text {
-            return Err(NotRead::Elsewhere);
-        }
         let corrected = locked(&self.corrected).get(display).cloned();
         let read = device.read(corrected.as_ref());
         read.map_err(|why| NotRead::Unreadable { why, alone: true })
@@ -334,14 +317,6 @@ impl Capture for Reading {
                     self.last = Last::Nothing;
                     if let Some(black) = Image::black(width, height) {
                         return Ok(black);
-                    }
-                }
-                Err(NotRead::Elsewhere) => {
-                    self.nothing += 1;
-                    if self.nothing >= MOMENT {
-                        return Err(
-                            "a program shows something that can't be seen from here".to_owned()
-                        );
                     }
                 }
                 Err(NotRead::Unplugged) => {

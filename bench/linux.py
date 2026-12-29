@@ -47,7 +47,7 @@ class Kind:
 
 MACHINES = {
     'bochs': Kind(['VGA'], ['bochs']),
-    'virtio, from the middle of its memory': Kind(['virtio-vga'], ['virtio-gpu'], draws='64 32', slow=True),
+    'virtio, from the middle of its memory': Kind(['virtio-vga'], ['virtio-gpu'], draws='64 32'),
     'cirrus, in 16 bits': Kind(['cirrus-vga'], ['cirrus']),
     'cirrus, with a driver of the old kind': Kind(['cirrus-vga'], ['cirrusfb+mode_option=640x480-16@60'], old=True),
     'two cards': Kind(['VGA', 'bochs-display,id=second'], ['bochs'], displays=2, dark=1, slow=True),
@@ -72,7 +72,8 @@ while read -r line; do
     desktop*) bench $line & desktop=$! ;;
     fail) kill $desktop; echo "DONE fail" ;;
     end) touch /tmp/end; echo "DONE end" ;;
-    debian) bench debian ;;
+    lock) bench lock ;;
+    unlock) bench unlock ;;
     unplug*) for card in /sys/class/drm/card*-${line#unplug }; do echo off >$card/status; done; echo "DONE unplug" ;;
     events) bench events & ;;
     scroll) seq 200 >/dev/tty1; echo "DONE scroll" ;;
@@ -99,7 +100,7 @@ def image(folder):
     shutil.copy(f'{REPO}/target/{TARGET}/release/examples/bench', f'{root}/bin/bench')
     orders = {}
     release = kernel.split('vmlinuz-')[1]
-    for driver in sorted({driver for kind in MACHINES.values() for driver in kind.drivers} | {'input-leds'}):
+    for driver in sorted({driver for kind in MACHINES.values() for driver in kind.drivers}):
         order = orders[driver] = []
         name, _, option = driver.partition('+')
         ask = ['modprobe', '-S', release, '--show-depends', name]
@@ -130,7 +131,7 @@ class Machine:
         self.kind = kind = MACHINES[name]
         self.folder = f'{folder}/{re.sub("[^a-z0-9]+", "-", name)}'
         os.makedirs(self.folder)
-        modules = [module for driver in (*kind.drivers, 'input-leds') for module in orders[driver]]
+        modules = [module for driver in kind.drivers for module in orders[driver]]
         loads = f'modules={",".join(modules)}' if modules else ''
         accelerated = ['-accel', 'kvm', '-cpu', 'host'] if os.access('/dev/kvm', os.W_OK) else ['-accel', 'tcg']
         command = [
@@ -247,19 +248,17 @@ class Machine:
         """Checks what a keyboard and a pointer do."""
         self.ask('events', 'LISTENING')
         self.type('Hello, world! {[~$]}')
-        # Text comes out as it is while another user holds Control, and with Caps Lock on.
+        # Text comes out as it is while Control is held, and with Caps Lock on.
         self.ask('press 224')
         self.type('cd /Mnt')
         self.ask('release 224')
         self.ask('tap 57')
         self.type('Caps LOCK')
         self.ask('tap 57')
-        # The same, by a layout that locks the letters in another way.
-        self.ask('debian')
-        self.type('Caps LOCK')
-        self.ask('tap 57')
-        self.type('Caps LOCK "1"')
-        self.ask('tap 57')
+        # A layout that switches to another could make it something else.
+        self.ask('lock')
+        self.check('NOT DONE' in ' '.join(self.ask('text switched')), 'text was typed by a layout that switches')
+        self.ask('unlock')
         # A key that is held types once: the viewer sends each repeat.
         self.ask('press 4')
         time.sleep(1)

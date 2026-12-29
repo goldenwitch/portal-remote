@@ -26,7 +26,6 @@ const NOTCH: i64 = 120;
 pub struct Hands {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
-    lock: keys::Lock,
     /// The keys that are down.
     held: BTreeSet<u16>,
     /// How far the wheel has turned that does not make a notch yet, across and along.
@@ -69,7 +68,6 @@ impl Hands {
             Ok(Self {
                 keyboard,
                 pointer,
-                lock: keys::Lock::default(),
                 held: BTreeSet::new(),
                 turned: [0; 2],
             })
@@ -141,7 +139,7 @@ impl Hands {
     /// Types `text`, or none of it where the keyboard can't type all of it: a command with a character left out
     /// is another command.
     async fn type_text(&mut self, text: &str) -> Result<(), NotDone> {
-        let layout = keys::layout(&mut self.lock).map_err(NotDone::This)?;
+        let layout = keys::layout().map_err(NotDone::This)?;
         let typed: Result<Vec<_>, _> = text
             .chars()
             .map(|character| layout.get(&character).ok_or(character))
@@ -263,7 +261,7 @@ pub struct Aim {
 }
 
 /// How to aim at each display that can be. Those that each show a part of one picture, as with X, say where they
-/// are in it, even one that is left alone. Where each has a picture of its own, only the desktop knows how they
+/// are in it, even one that is left alone. Where each has a picture of its own, only what drew them knows how they
 /// lie, and a click might land on another. One that says nothing is everything there is, if it is alone.
 pub fn aims(found: &[Found]) -> HashMap<String, Aim> {
     let shown: Vec<_> = found

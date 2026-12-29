@@ -207,30 +207,6 @@ async fn of_moves_that_wait_the_last_is_done() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_key_two_users_hold_stays_down_until_both_let_go() {
-    let (viewer, computer, _shared) = let_in().await;
-    let person = within(viewer.hands()).await.expect("let in");
-    let script = within(viewer.hands()).await.expect("let in");
-    person.send(key(0xe1, true)).expect("sent");
-    script.send(key(0xe1, true)).expect("sent");
-    script.send(key(4, true)).expect("sent");
-    idle().await;
-    assert_eq!(computer.done(), [key(0xe1, true), key(4, true)]);
-    // As a page's does when its connection goes.
-    drop(script);
-    idle().await;
-    assert_eq!(computer.done(), [key(4, false)]);
-    person.send(key(0xe1, false)).expect("sent");
-    idle().await;
-    assert_eq!(computer.done(), [key(0xe1, false)]);
-    // And hands can be had again once everyone has let go.
-    drop(person);
-    let again = within(viewer.hands()).await.expect("let in");
-    let pressed = again.send(key(5, true)).expect("sent");
-    within(pressed.arrived()).await.expect("arrived");
-}
-
-#[tokio::test(start_paused = true)]
 async fn giving_up_on_hands_lets_another_have_them() {
     let (viewer, computer) = (Viewer::new(), Computer::new());
     let shared = session(&viewer, &computer).await;
@@ -320,19 +296,18 @@ async fn an_input_that_fails_badly_ends_the_control_and_releases_what_is_held() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn one_users_mistake_does_not_end_anothers_control() {
+async fn a_mistake_does_not_end_the_control() {
     let (viewer, computer, _shared) = let_in().await;
-    let person = within(viewer.hands()).await.expect("let in");
-    let script = within(viewer.hands()).await.expect("let in");
-    person.send(key(4, true)).expect("sent");
+    let hands = within(viewer.hands()).await.expect("let in");
+    hands.send(key(4, true)).expect("sent");
     let nowhere = Input::Move(Point {
         display: "x".repeat(257),
         x: 0,
         y: 0,
     });
-    assert_eq!(script.send(nowhere).err(), Some(NotSent::NoSuchDisplay));
+    assert_eq!(hands.send(nowhere).err(), Some(NotSent::NoSuchDisplay));
     // Not a key on any keyboard.
-    script.send(key(1 << 40, true)).expect("sent");
+    hands.send(key(1 << 40, true)).expect("sent");
     idle().await;
     assert_eq!(computer.done(), [key(4, true)]);
 }
@@ -412,34 +387,6 @@ async fn an_input_that_was_not_done_is_told_with_why_and_others_go_on() {
         assert!(within(not.arrived()).await.is_err());
     }
     within(text("last").arrived()).await.expect("arrived");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_click_during_anothers_drag_is_refused() {
-    let (viewer, computer, _shared) = let_in().await;
-    let person = within(viewer.hands()).await.expect("let in");
-    let script = within(viewer.hands()).await.expect("let in");
-    let button = |down| Input::Button {
-        at: Point {
-            display: "main".to_owned(),
-            x: 1,
-            y: 1,
-        },
-        button: Button::Left,
-        down,
-    };
-    person.send(button(true)).expect("sent");
-    assert_eq!(script.send(button(true)).err(), Some(NotSent::Held));
-    let nothing = script.send(button(false)).expect("nothing to do");
-    within(nothing.arrived()).await.expect("nothing to do");
-    person.send(key(4, true)).expect("sent");
-    let tapped = script.send(Input::Tap { code: 4 }).err();
-    assert_eq!(tapped, Some(NotSent::Held));
-    person.send(button(false)).expect("sent");
-    let clicked = script.send(button(true)).expect("sent");
-    within(clicked.arrived()).await.expect("arrived");
-    let done = [button(true), key(4, true), button(false), button(true)];
-    assert_eq!(computer.done(), done);
 }
 
 #[tokio::test(start_paused = true)]

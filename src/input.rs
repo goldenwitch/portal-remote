@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BUSL-1.1
-//! What a person, or a script, does with a keyboard and a pointer.
+//! What is done with a keyboard and a pointer.
 
 /// A place on a display, in its pixels from the top left.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,8 +53,8 @@ pub enum Input {
     Text(String),
     /// The pointer moved.
     Move(Point),
-    /// A button pressed or released. It says where, so that it lands there when others move the pointer
-    /// too.
+    /// A button pressed or released. It says where, so that it lands there when someone at that computer has moved
+    /// the pointer since.
     Button {
         at: Point,
         button: Button,
@@ -91,11 +91,6 @@ impl Input {
 }
 
 impl Held {
-    /// Whether several users can hold it: Shift, Control, Alt or Super, which change what each of them does.
-    pub(crate) fn is_shared(self) -> bool {
-        matches!(self, Self::Key(0xe0..=0xe7))
-    }
-
     /// What releases this, with the pointer last at `at`. A button is only held once the pointer has
     /// been somewhere.
     pub(crate) fn release(self, at: Option<&Point>) -> Option<Input> {

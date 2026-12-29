@@ -49,8 +49,6 @@ pub struct Card {
     /// Whether a picture its driver says nothing of is in plain rows, and whether one it says is, is.
     plain: bool,
     honest: bool,
-    /// Whether its driver is one of [`FIRMWARE`].
-    pub is_firmware: bool,
     /// The hardware it is, in `/sys`.
     pub hardware: Option<PathBuf>,
 }
@@ -63,15 +61,11 @@ impl AsFd for Card {
 impl drm::Device for Card {}
 impl drm::control::Device for Card {}
 
-/// The drivers that are for whatever screen the firmware set up, and not for a card.
-const FIRMWARE: [&str; 3] = ["efidrm", "simpledrm", "vesadrm"];
-
 /// The graphics cards that show something, each open for as long as it does.
 ///
 /// The first program to open a card owns what it shows until it lets go, so one opened again and again would now
-/// and then be in the way of a desktop that is starting. And the kernel puts the console back on a card when the
-/// last program closes it, as when a desktop has ended, so one that is dark is not kept open. A card with nothing
-/// to show is not even asked: that would keep one that saves power from sleeping.
+/// and then be in the way of another program that is starting. And the kernel puts the console back on a card when
+/// the last program closes it, so one that shows nothing is not kept open.
 #[derive(Default)]
 pub struct Cards(Mutex<HashMap<At, Kept>>);
 
@@ -87,14 +81,14 @@ struct Kept {
 
 /// A card, as it was looked for.
 pub struct Seen {
-    /// Open, if it shows something.
-    pub card: Option<Arc<Card>>,
+    /// The displays it shows something on.
+    pub shown: Vec<Found>,
+    /// Those plugged in to it that it shows nothing on.
+    pub dark: Vec<Display>,
     /// Whether it shows something again, having gone dark.
     pub is_back: bool,
     /// The hardware it is, in `/sys`.
     pub hardware: Option<PathBuf>,
-    /// The displays plugged in to it that it shows nothing on.
-    pub dark: Vec<Display>,
 }
 
 impl Cards {
@@ -123,14 +117,26 @@ impl Cards {
                     kept.card = None;
                 } else if kept.card.is_none() {
                     kept.card = Card::open(&at.0, at.1, hardware.clone()).map(Arc::new);
-                    is_back = kept.card.is_some() && std::mem::replace(&mut kept.shown, true);
+                    is_back = kept.shown;
                 }
-                let dark = sockets.into_iter().filter(|socket| !socket.lit);
+                let card = kept.card.as_ref();
+                let shown = card.map(|card| card.displays()).unwrap_or_default();
+                if shown.is_empty() {
+                    // A socket can be lit with no picture, as when the program that drew it was ended.
+                    (kept.card, is_back) = (None, false);
+                } else {
+                    kept.shown = true;
+                }
+                let dark = sockets
+                    .into_iter()
+                    .filter(|socket| shown.iter().all(|it| it.display.name != socket.name))
+                    .map(|socket| socket.dark(&at.0))
+                    .collect();
                 Seen {
-                    card: kept.card.clone(),
+                    shown,
+                    dark,
                     is_back,
                     hardware,
-                    dark: dark.map(|socket| socket.dark(&at.0)).collect(),
                 }
             })
             .collect()
@@ -232,7 +238,6 @@ impl Card {
             file,
             plain: false,
             honest: false,
-            is_firmware: false,
             hardware,
         };
         let _ = card.release_master_lock();
@@ -244,7 +249,6 @@ impl Card {
                 PLAIN.contains(&driver) && !(driver == "virtio_gpu" && card.draws_elsewhere());
             // Nouveau says that a picture is in plain rows where it only wasn't told otherwise.
             card.honest = driver != "nouveau";
-            card.is_firmware = FIRMWARE.contains(&driver);
         }
         Some(card)
     }
@@ -294,9 +298,10 @@ impl Card {
                 let crtc = crtc?;
                 let (mode, picture) = (crtc.mode()?, crtc.framebuffer()?);
                 Some(Found {
-                    place: Some(Place {
+                    // It can't be told of a picture that is compressed.
+                    place: self.size_of(picture).map(|whole| Place {
                         picture: (self.number, picture.into()),
-                        whole: self.size_of(picture)?,
+                        whole,
                         at: crtc.position(),
                     }),
                     display: Display {
@@ -324,9 +329,7 @@ impl Card {
     }
 
     /// What the display with this name shows.
-    ///
-    /// `console` is the pictures that the console was last seen on, where a program has taken the card over since.
-    pub fn read(&self, display: &str, console: &[(u64, u32)]) -> Result<Raw, NotRead> {
+    pub fn read(&self, display: &str) -> Result<Raw, NotRead> {
         let mut connected = self.connected();
         let alone = connected.len() == 1;
         let found = connected.iter().position(|it| it.name == display);
@@ -334,9 +337,6 @@ impl Card {
         let crtc = crtc.ok_or(NotRead::Nothing)?;
         let shown = crtc.framebuffer().ok_or(NotRead::Nothing)?;
         let (width, height) = crtc.mode().ok_or(NotRead::Nothing)?.size();
-        if self.is_firmware && console.contains(&(self.number, shown.into())) {
-            return Err(NotRead::Elsewhere);
-        }
         // Where the display is in the memory, which can hold several side by side.
         let (left, top) = crtc.position();
         let shown = match self.get_planar_framebuffer(shown) {
@@ -405,11 +405,8 @@ impl Card {
 pub enum NotRead {
     /// It is not plugged in any more.
     Unplugged,
-    /// Nothing is shown on it, as for a moment while a desktop starts.
+    /// Nothing is shown on it, as for a moment while a program takes it over.
     Nothing,
-    /// A program has taken the console over, and what can be read is still the console's. It may be about to show
-    /// something here, or show it by another driver, where it can't be seen from here.
-    Elsewhere,
     /// What it shows can't be read, and whether it is its card's only display.
     Unreadable { why: String, alone: bool },
 }

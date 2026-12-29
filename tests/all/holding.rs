@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BUSL-1.1
-//! What each user is told of what they and the others do, and what is held.
+//! What is held, what becomes of an input that is refused, and who has the computer's keyboard and pointer.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -37,82 +37,6 @@ async fn a_press_after_a_refused_one_is_done_if_told_so() {
     assert!(
         again.is_err() || done == [left(1, true)],
         "told {again:?}, done {done:?}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_refused_press_does_not_keep_the_button_from_others() {
-    let (viewer, _computer, _shared) = let_in().await;
-    let person = within(viewer.hands()).await.unwrap();
-    let script = within(viewer.hands()).await.unwrap();
-    let first = within(script.send(left(OFF, true)).unwrap().arrived()).await;
-    assert!(first.is_err());
-    assert!(
-        person.send(left(1, true)).is_ok(),
-        "refused as held, and nothing is"
-    );
-}
-
-/// The second user's Shift is on its way in the first's press, and is never pressed.
-#[tokio::test(start_paused = true)]
-async fn a_shared_press_is_not_told_before_it_is_done() {
-    let (viewer, computer, shared) = let_in().await;
-    let person = within(viewer.hands()).await.unwrap();
-    let script = within(viewer.hands()).await.unwrap();
-    shared.cut();
-    let one = person.send(key(0xe1, true)).unwrap();
-    let other = script.send(key(0xe1, true)).unwrap();
-    let other = tokio::time::timeout(Duration::from_secs(1), other.arrived()).await;
-    shared.viewer_notices();
-    shared.shown_notices();
-    shared.mend();
-    assert!(within(one.arrived()).await.is_err());
-    idle().await;
-    assert_eq!(computer.done(), []);
-    assert!(!matches!(other, Ok(Ok(()))), "told that it was done");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_tap_of_a_shared_key_is_done_if_told_so() {
-    let (viewer, computer, _shared) = let_in().await;
-    let person = within(viewer.hands()).await.unwrap();
-    let script = within(viewer.hands()).await.unwrap();
-    person.send(key(0xe3, true)).unwrap();
-    idle().await;
-    computer.done();
-    assert_eq!(
-        script.send(Input::Tap { code: 0xe3 }).err(),
-        Some(NotSent::Held)
-    );
-    assert_eq!(
-        person.send(Input::Tap { code: 0xe3 }).err(),
-        Some(NotSent::Held)
-    );
-}
-
-/// One user's move to nowhere replaces another's good one, which is lost.
-#[tokio::test(start_paused = true)]
-async fn a_bad_move_does_not_undo_anothers() {
-    let (viewer, computer, _shared) = let_in().await;
-    let person = within(viewer.hands()).await.unwrap();
-    let script = within(viewer.hands()).await.unwrap();
-    let good = person.send(Input::Move(at(1))).unwrap();
-    let bad = script.send(Input::Move(at(OFF))).unwrap();
-    let (good, bad) = (within(good.arrived()).await, within(bad.arrived()).await);
-    assert!(bad.is_err());
-    assert_eq!((good, computer.done()), (Ok(()), vec![Input::Move(at(1))]));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_bad_move_is_not_told_as_done() {
-    let (viewer, _computer, _shared) = let_in().await;
-    let person = within(viewer.hands()).await.unwrap();
-    let script = within(viewer.hands()).await.unwrap();
-    let bad = script.send(Input::Move(at(OFF))).unwrap();
-    person.send(Input::Move(at(1))).unwrap();
-    assert!(
-        within(bad.arrived()).await.is_err(),
-        "told that the move past the edge was done"
     );
 }
 
@@ -176,7 +100,7 @@ async fn hostile_viewer_leaves_no_button_down() {
 
 /// As the example at the top of lib.rs reads a picture.
 #[tokio::test(start_paused = true)]
-async fn a_second_user_sees_a_display_that_does_not_change() {
+async fn a_display_shown_twice_is_seen_twice_though_it_does_not_change() {
     let (viewer, _computer, _shared) = let_in().await;
     let mut first = viewer.picture("main");
     until(&mut first, |latest| latest.current).await;
@@ -248,4 +172,31 @@ async fn a_computer_that_is_far_behind_is_sent_no_more() {
     within(released.arrived()).await.expect("arrived");
     assert_eq!(computer.done().last(), Some(&key(0xe1, false)));
     assert!(hands.send(key(4, true)).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_has_the_keyboard_and_pointer_at_a_time() {
+    let (viewer, computer, _shared) = let_in().await;
+    let page = within(viewer.hands()).await.unwrap();
+    page.send(key(4, true)).unwrap();
+    assert_eq!(within(viewer.hands()).await.err(), Some(NotTaken::InUse));
+    // Letting them go releases what is held, and they can be had again at once.
+    drop(page);
+    let next = within(viewer.hands()).await.unwrap();
+    assert_eq!(computer.done(), [key(4, true), key(4, false)]);
+    within(next.send(key(5, true)).unwrap().arrived())
+        .await
+        .unwrap();
+}
+
+/// Those that have stopped needn't be dropped before others are asked for.
+#[tokio::test(start_paused = true)]
+async fn hands_that_a_loss_ended_are_not_in_use() {
+    let (viewer, _computer, shared) = let_in().await;
+    let _before = within(viewer.hands()).await.unwrap();
+    shared.viewer_notices();
+    shared.shown_notices();
+    shared.mend();
+    idle().await;
+    assert!(within(viewer.hands()).await.is_ok());
 }

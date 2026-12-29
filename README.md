@@ -3,8 +3,9 @@
 See another computer's screen, and use it from the device in front of you. The two computers connect
 through [Portal](https://github.com/goldenwitch/portal), so the one you reach needs no public address.
 
-Portal Remote is a library, for applications that show one computer on another.
-[Portal Rescue](https://github.com/goldenwitch/portal-rescue) is one.
+Portal Remote is a library, for applications that show one computer on another over a single connection between the two.
+[Portal Rescue](https://github.com/goldenwitch/portal-rescue) is one. What it needs of the computer shown is behind one interface,
+[`System`](src/system.rs), so that a rescue's console and a desktop can be shown in the same way. There is one for a Linux console.
 
 - [Inside an application](design/inside-an-application.md): how to put it to work.
 - [The journeys](design/README.md): what people do with it, and how to tell that it worked.
@@ -24,7 +25,7 @@ ci/spdx.sh
 
 CI runs these on Linux and Windows.
 
-`bench/linux.py` boots virtual machines with different graphics cards and no desktop, and checks that the viewer
+`bench/linux.py` boots virtual machines with different graphics cards, and checks that the viewer
 sees exactly what each one's monitor shows, and that what it types arrives. It needs root, and says what else.
 
 ## Licensing

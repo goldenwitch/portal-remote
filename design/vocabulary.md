@@ -10,12 +10,10 @@
 - **Shown side**: the part of Portal Remote on the computer whose screen is seen. It holds the `shown` side of
   [`remote.contract`](../remote.contract).
 - **Viewer**: the part of Portal Remote on the other computer. It holds the `viewer` side.
-- **User**: a person or a script that sees and uses the computer through a viewer. A viewer can have several.
-- **System**: the code through which the shown side reads its computer's displays and does inputs on it.
+- **System**: the code through which the shown side reads its computer's displays and does inputs on it. There is one for each kind of computer.
 - **Display**: one of the computer's screens, known by its **name**.
 - **Picture**: a display's pixels, as the viewer has them.
 - **Input**: a key or button pressed or released, text typed, the pointer moved, or the wheel turned.
-- **Control**: the `control` conversation, and the inputs with its number. The viewer has one at a time, which its users
-  share.
-- **Hands**: one user's part in a control, with the keys and buttons that user holds down.
+- **Control**: the `control` conversation, and the inputs with its number. The viewer has one at a time.
+- **Hands**: the application's hold on a control, through which it sends inputs.
 - **Let in**: allowed by the shown side's application to see and use the computer.
