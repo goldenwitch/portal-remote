@@ -24,6 +24,9 @@ ci/spdx.sh
 
 CI runs these on Linux and Windows.
 
+`bench/linux.py` boots virtual machines with different graphics cards and no desktop, and checks that the viewer
+sees exactly what each one's monitor shows, and that what it types arrives. It needs root, and says what else.
+
 ## Licensing
 
 **Dual-license (BUSL-1.1 + Commercial):**

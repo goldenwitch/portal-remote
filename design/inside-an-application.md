@@ -54,6 +54,9 @@ sharing.leave("Restarting.");        // before closing the side
 sharing.released().await;            // before the program exits, so that no key is left down
 ```
 
+`system` is a [`System`](../src/system.rs) for the kind of computer it is. For Linux with no desktop that is
+[`linux::Linux`](../src/linux.rs), which needs root. An application can write its own for another.
+
 The viewer waits until `allow`, `stop` or `leave`. The application's own conversations don't. Dropping `sharing` does what `leave` does, so keep it for as long as the viewer
 may be in.
 

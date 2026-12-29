@@ -22,7 +22,14 @@ all = "warn"
 contracts-behaviors = { git = "https://github.com/goldenwitch/portal-contracts", branch = "main" }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 portal = { git = "https://github.com/goldenwitch/portal", branch = "main" }
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+# What a Linux computer's displays and input are reached through (src/linux.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+drm = "0.15"
+evdev = "0.13.2"
+libc = "0.2"
+memmap2 = "0.9"
 
 [build-dependencies]
 contracts-build = { git = "https://github.com/goldenwitch/portal-contracts", branch = "main" }
@@ -33,4 +40,4 @@ contracts-behaviors = { git = "https://github.com/goldenwitch/portal-contracts",
 contracts-portal = { git = "https://github.com/goldenwitch/portal-contracts", branch = "main" }
 portal = { git = "https://github.com/goldenwitch/portal", branch = "main", features = ["testing"] }
 portal-dropspot = { git = "https://github.com/goldenwitch/portal", branch = "main", features = ["testing"] }
-tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

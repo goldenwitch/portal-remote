@@ -18,6 +18,8 @@
 mod connection;
 mod image;
 mod input;
+#[cfg(target_os = "linux")]
+pub mod linux;
 mod shown;
 mod system;
 mod viewer;

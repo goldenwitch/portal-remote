@@ -70,7 +70,7 @@ last picture for them.
 Users share a control. The viewer MUST send a key or button as pressed when the first user presses it, and as released when the last
 user holding it releases it or leaves. It sends `Done` when the last user leaves.
 
-A key held down repeats on the shown computer, and goes on doing so until a loss is noticed. So a user's keyboard SHOULD send a key that
+A key held down can repeat on the shown computer, and go on doing so until a loss is noticed. So a user's keyboard SHOULD send a key that
 repeats as pressed and released each time it does, and hold down only keys such as Shift and Control. A mouse button held as the connection
 is lost is released where the pointer last was.
 
