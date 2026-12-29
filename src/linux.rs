@@ -9,9 +9,13 @@
 //! - **A framebuffer device** (`fbdev.rs`) is all there is of a display whose driver has no KMS. Of one that has, it
 //!   is the console's own memory, and is read where the driver's can't be while the console is what is shown.
 //!
+//! While the console is what is shown, the pointer selects and pastes text there, or is told to the program that asks
+//! for it (`console.rs`). A program that has taken the displays over gets it as that of a mouse.
+//!
 //! It is not for a desktop. One can draw where neither way sees it, and doesn't tell how its keyboard is laid out or
 //! where its displays lie. A desktop is to have a [`System`] that asks the desktop.
 
+mod console;
 mod fbdev;
 mod keys;
 mod kms;
@@ -26,7 +30,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::{Capture, Display, Image, Input, Layout, NotDone, System};
+use crate::{Capture, Display, Image, Input, Layout, NotDone, Point, System};
 use kms::NotRead;
 use pixels::Raw;
 use uinput::Aim;
@@ -44,6 +48,7 @@ const MOMENT: u32 = 20;
 /// The displays, keyboard and pointer of this computer.
 pub struct Linux {
     screens: Arc<Screens>,
+    mouse: tokio::sync::Mutex<console::Mouse>,
     /// Or why this computer has no keyboard and pointer for it.
     hands: tokio::sync::Mutex<Result<uinput::Hands, String>>,
 }
@@ -72,6 +77,7 @@ impl Linux {
         });
         Self {
             screens,
+            mouse: tokio::sync::Mutex::default(),
             hands: tokio::sync::Mutex::new(uinput::Hands::new()),
         }
     }
@@ -125,6 +131,17 @@ impl Screens {
             *before = now;
             changed
         });
+    }
+
+    /// Whether a place is on a display that is shown, or why not.
+    fn is_on(&self, at: &Point) -> Result<(), String> {
+        let displays = self.displays.borrow();
+        let display = displays.iter().find(|it| it.name == at.display);
+        match display.map(|display| &display.size) {
+            Some(Ok((width, height))) if at.x < *width && at.y < *height => Ok(()),
+            Some(Ok(_)) => Err("it is past the display's edge".to_owned()),
+            _ => Err(format!("there is no display {}", at.display)),
+        }
     }
 
     /// What `display` shows, by the first way that can read it.
@@ -224,6 +241,25 @@ impl System for Linux {
     }
 
     async fn act(&self, input: Input) -> Result<(), NotDone> {
+        if let Some(at) = input.at()
+            && fbdev::console_is_shown()
+            && !self.lets_go_of_pointer(&input).await
+        {
+            let lets_go = matches!(input, Input::Button { down: false, .. });
+            let on = self.screens.is_on(at);
+            let place = (at.x, at.y);
+            let mut mouse = self.mouse.lock().await;
+            let done = match input {
+                // A button that is let go is let go wherever it is.
+                _ if !lets_go && on.is_err() => on,
+                Input::Button { button, down, .. } => mouse.pressed(place, button, down),
+                Input::Scroll { .. } => {
+                    Err("the console has nothing for the wheel to turn".to_owned())
+                }
+                _ => mouse.moved(place),
+            };
+            return done.map_err(NotDone::This);
+        }
         let aim = input.at().map(|at| {
             let found = locked(&self.screens.aims).get(&at.display).copied();
             found.ok_or_else(|| {
@@ -256,6 +292,23 @@ impl System for Linux {
         // Its size may have changed, by which the pointer is put on it.
         let screens = self.screens.clone();
         blocking(move || screens.look()).await
+    }
+}
+
+impl Linux {
+    /// Whether an input lets go of a button that is down on the virtual pointer, as from before the console was shown.
+    async fn lets_go_of_pointer(&self, input: &Input) -> bool {
+        match input {
+            Input::Button {
+                button,
+                down: false,
+                ..
+            } => {
+                let hands = self.hands.lock().await;
+                hands.as_ref().is_ok_and(|hands| hands.has_down(*button))
+            }
+            _ => false,
+        }
     }
 }
 

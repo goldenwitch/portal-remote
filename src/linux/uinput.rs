@@ -26,8 +26,9 @@ const NOTCH: i64 = 120;
 pub struct Hands {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
-    /// The keys that are down.
+    /// The keys that are down, and the pointer's buttons.
     held: BTreeSet<u16>,
+    pressed: BTreeSet<Button>,
     /// How far the wheel has turned that does not make a notch yet, across and along.
     turned: [i64; 2],
 }
@@ -69,10 +70,16 @@ impl Hands {
                 keyboard,
                 pointer,
                 held: BTreeSet::new(),
+                pressed: BTreeSet::new(),
                 turned: [0; 2],
             })
         };
         make().map_err(|error| format!("this computer takes no keyboard: {error}"))
+    }
+
+    /// Whether a button of the pointer is down.
+    pub fn has_down(&self, button: Button) -> bool {
+        self.pressed.contains(&button)
     }
 
     /// Does an input. `aim` is how the pointer is put on the display that the input is on, if it is on one, or
@@ -114,6 +121,11 @@ impl Hands {
                 }
                 let pressed = press(code(button).code(), down);
                 self.pointer.emit(&[pressed]).map_err(gone)?;
+                if down {
+                    self.pressed.insert(button);
+                } else {
+                    self.pressed.remove(&button);
+                }
             }
             Input::Scroll { at, across, along } => {
                 self.put(place(&at)?)?;

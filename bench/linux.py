@@ -74,6 +74,11 @@ while read -r line; do
     end) touch /tmp/end; echo "DONE end" ;;
     lock) bench lock ;;
     unlock) bench unlock ;;
+    graphics) bench graphics ;;
+    console) bench console ;;
+    words) printf '\033[2J\033[10;11Halpha bravo charlie\033[25;61Hdelta echo\033[14;1H' >/dev/tty1; echo "DONE words" ;;
+    told) printf '\033[?1000h' >/dev/tty1; echo "DONE told" ;;
+    untold) printf '\033[?1000l' >/dev/tty1; echo "DONE untold" ;;
     unplug*) for card in /sys/class/drm/card*-${line#unplug }; do echo off >$card/status; done; echo "DONE unplug" ;;
     events) bench events & ;;
     scroll) seq 200 >/dev/tty1; echo "DONE scroll" ;;
@@ -272,6 +277,9 @@ class Machine:
         self.check('NOT DONE' in told and 'é' in told, f'it was told {told!r} of text with no key for é')
         self.type('nothing before this')
         display = self.first()
+        self.select(display)
+        # A program that has taken the console over is given a pointer instead.
+        self.ask('graphics')
         on = ' '.join(self.ask(f'click {display} 0 0'))
         off = ' '.join(self.ask(f'click {display} 9999 0'))
         # With two displays, where they lie isn't known, and a click could land on the other.
@@ -285,6 +293,28 @@ class Machine:
         self.check(not clicks or 'ABS_X' in placed and 'ABS_Y' in placed, 'a second click was made wherever it was')
         self.check('NOT DONE' in off, 'a click past the edge was said to be made')
         self.check(('NOT DONE' in on) == (clicks == 0), 'what became of a click was not said')
+        self.ask('console')
+
+    def select(self, display):
+        """Checks that text on the console is selected where it is, and pasted."""
+        def middle(row, column):
+            return f'{column * 8 - 4} {row * 16 - 8}'
+        self.ask('words')
+        for row, first, last, text in ((10, 17, 21, 'bravo'), (25, 61, 65, 'delta'), (10, 15, 11, 'alpha')):
+            self.ask(f'drag {display} {middle(row, first)} {middle(row, last)}')
+            self.ask(f'paste {display} 0 0')
+            self.type('', arrives=text)
+        # Clicked twice, it is the word.
+        for _ in range(2):
+            self.ask(f'click {display} {middle(10, 25)}')
+        self.ask(f'paste {display} 0 0')
+        self.type('', arrives='charlie')
+        self.check('NOT DONE' in ' '.join(self.ask(f'click {display} 9999 0')), 'a click past the edge was made')
+        # A program that asks is told of the button and where, as terminals tell it.
+        self.ask('told')
+        self.ask(f'click {display} {middle(10, 17)}')
+        self.type('', arrives='\x1b[M 1*\x1b[M#1*')
+        self.ask('untold')
 
     def first(self):
         """The first display it was told of that can be seen."""

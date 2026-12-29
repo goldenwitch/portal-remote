@@ -5,11 +5,13 @@
 //! It reads what to do from its input, a line each. `see <file>` writes each display's picture to
 //! `<file>-<display>.ppm` once it stops changing, keeping the picture for the next time. `gone <display>` waits
 //! for a kept picture to end. `text <text>` types it and Enter, `tap <usage>` a key, and `click <display> <x> <y>`
-//! clicks there. `press <usage>` and `release <usage>` hold a key down. `stop` ends the sharing.
+//! clicks there. `drag <display> <x> <y> <x> <y>` drags with the left button, and `paste <display> <x> <y>` clicks the
+//! right one. `press <usage>` and `release <usage>` hold a key down. `stop` ends the sharing.
 //!
 //! `bench desktop [<x> <y>]` stands in for a desktop instead: it takes over every display, and draws on each
 //! from its own memory, starting at `x`, `y` of it. It ends once there is a file `/tmp/end`. `bench events` says what
 //! the pointer does, and `bench lock` gives the console a layout that switches to another, until `bench unlock`.
+//! `bench graphics` takes the console from what is shown, until `bench console`.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {}
@@ -22,6 +24,8 @@ async fn main() {
         Some("events") => events(),
         Some("lock") => lock(true),
         Some("unlock") => lock(false),
+        Some("graphics") => graphics(true),
+        Some("console") => graphics(false),
         _ => linux::run().await,
     }
 }
@@ -29,18 +33,33 @@ async fn main() {
 /// Has Caps Lock's key lock left Control in its place, as Debian's layouts for many languages do, or be itself again.
 #[cfg(target_os = "linux")]
 fn lock(on: bool) {
-    use std::os::fd::AsRawFd;
     /// `KDSKBENT`, from `linux/kd.h`, and `K_CTRLLLOCK` and `K_CAPS`, from `linux/keyboard.h`.
     const SET: libc::Ioctl = 0x4b47;
     const LOCK: u16 = 0x0a06;
     const ITSELF: u16 = 0x0207;
-    let console = std::fs::File::open("/dev/tty0").expect("the console");
     let [low, high] = if on { LOCK } else { ITSELF }.to_le_bytes();
     let entry = [0u8, 58, low, high];
-    #[allow(unsafe_code)] // SAFETY: a `kbentry` is these four bytes, which outlive the call.
-    let asked = unsafe { libc::ioctl(console.as_raw_fd(), SET, entry.as_ptr()) };
-    assert_eq!(asked, 0);
+    set(SET, entry.as_ptr() as libc::c_ulong);
     println!("DONE {}", if on { "lock" } else { "unlock" });
+}
+
+/// Takes the console from what is shown, as a desktop does, or gives it back.
+#[cfg(target_os = "linux")]
+fn graphics(on: bool) {
+    /// `KDSETMODE`, from `linux/kd.h`, which is given `KD_GRAPHICS` or `KD_TEXT`.
+    const SET: libc::Ioctl = 0x4b3a;
+    set(SET, on.into());
+    println!("DONE {}", if on { "graphics" } else { "console" });
+}
+
+#[cfg(target_os = "linux")]
+fn set(what: libc::Ioctl, to: libc::c_ulong) {
+    use std::os::fd::AsRawFd;
+    let console = std::fs::File::open("/dev/tty0").expect("the console");
+    #[allow(unsafe_code)]
+    // SAFETY: `to` is a number, or where what the kernel reads is, which outlives the call.
+    let asked = unsafe { libc::ioctl(console.as_raw_fd(), what, to) };
+    assert_eq!(asked, 0);
 }
 
 /// Says each thing the pointer does, as the computer's programs are told it.
@@ -188,7 +207,9 @@ mod linux {
                     let (code, down) = (usage(rest), what == "press");
                     done(&viewer, Input::Key { code, down }).await;
                 }
-                "click" => click(&viewer, rest).await,
+                "click" => press(&viewer, rest, Button::Left).await,
+                "paste" => press(&viewer, rest, Button::Right).await,
+                "drag" => press(&viewer, rest, Button::Left).await,
                 "stop" => {
                     sharing.stop("the bench is over");
                     sharing.released().await;
@@ -219,18 +240,27 @@ mod linux {
         println!("ENDED {:?}", picture.latest().ended);
     }
 
-    async fn click(viewer: &Viewer<Memory>, at: &str) {
+    /// Presses a button at one place, and lets it go there or at another.
+    async fn press(viewer: &Viewer<Memory>, at: &str, button: Button) {
         let mut parts = at.split(' ');
-        let mut part = || parts.next().expect("a display, x and y");
-        let at = Point {
-            display: part().to_owned(),
-            x: part().parse().expect("x"),
-            y: part().parse().expect("y"),
+        let display = parts.next().expect("a display");
+        let numbers: Vec<u64> = parts.map(|n| n.parse().expect("x or y")).collect();
+        let places = numbers.as_chunks::<2>().0.iter().map(|at| Point {
+            display: display.to_owned(),
+            x: at[0],
+            y: at[1],
+        });
+        let places: Vec<_> = places.collect();
+        let (from, to) = (&places[0], &places[places.len() - 1]);
+        let button = |at: &Point, down| {
+            let at = at.clone();
+            Input::Button { at, button, down }
         };
-        for down in [true, false] {
-            let (at, button) = (at.clone(), Button::Left);
-            done(viewer, Input::Button { at, button, down }).await;
+        done(viewer, button(from, true)).await;
+        if from != to {
+            done(viewer, Input::Move(to.clone())).await;
         }
+        done(viewer, button(to, false)).await;
     }
 
     /// Says the displays, and writes each one's picture.
