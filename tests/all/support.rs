@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -16,8 +16,8 @@ use contracts_portal::memory::{self, Memory};
 use contracts_portal::{Ended, Session, Stream};
 use portal::NotStarted;
 use portal_remote::{
-    Capture, Connection, Display, Image, Input, Latest, Layout, Link, NotDone, Picture, Sharing,
-    System, Viewer, ViewerInput, remote, shown,
+    Capture, Connection, Display, Image, Input, Latest, Layout, Link, NotDone, Picture, Point,
+    Sharing, System, Viewer, ViewerInput, remote, shown,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -34,6 +34,8 @@ pub struct Computer {
     pub layout: Mutex<Option<Layout>>,
     /// How long typing takes.
     pub typing: Mutex<Duration>,
+    /// Whether letting go of key 4 panics.
+    pub fragile: AtomicBool,
 }
 
 impl Computer {
@@ -47,6 +49,7 @@ impl Computer {
             read: Arc::default(),
             layout: Mutex::new(None),
             typing: Mutex::default(),
+            fragile: AtomicBool::new(false),
         };
         computer.show("main", image(100, 70, 1));
         Arc::new(computer)
@@ -75,6 +78,16 @@ impl Computer {
     /// What has been done since this was last asked.
     pub fn done(&self) -> Vec<Input> {
         std::mem::take(&mut self.done.lock().unwrap())
+    }
+}
+
+/// Past the edge of every display there is.
+pub const OFF: u64 = 5000;
+
+fn input_at(input: &Input) -> Option<&Point> {
+    match input {
+        Input::Move(at) | Input::Button { at, .. } | Input::Scroll { at, .. } => Some(at),
+        _ => None,
     }
 }
 
@@ -115,6 +128,13 @@ impl System for Computer {
     }
 
     async fn act(&self, input: Input) -> Result<(), NotDone> {
+        let off = input_at(&input).is_some_and(|at| at.x >= OFF);
+        // A button is let go wherever it is.
+        if off && !matches!(input, Input::Button { down: false, .. }) {
+            return Err(NotDone::This("past the edge".to_owned()));
+        }
+        let fragile = self.fragile.load(Ordering::SeqCst);
+        assert!(!fragile || input != key(4, false), "as a test asks");
         if let Input::Text(text) = &input {
             assert_ne!(text, "crash", "as a test asks");
             if text.contains('é') {

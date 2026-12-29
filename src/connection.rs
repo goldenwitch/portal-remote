@@ -33,7 +33,10 @@ impl Connection {
             loop {
                 // A connection can be lost and found again between two looks, so the count is of what the
                 // journal holds. Its links are counted to know when to look.
-                let look = |now: &PortalState| Some((now.status, now.progress.lost));
+                let look = |now: &PortalState| {
+                    let links = now.progress;
+                    Some((now.status, links.lost, links.established))
+                };
                 let now = match state.until(|now| look(now) != before).await {
                     Ok(now) => now,
                     Err(_) => break,

@@ -75,6 +75,10 @@ Users share a control. Several can hold Shift, Control, Alt or Super. The viewer
 presses it, and as released when the last user holding it releases it or leaves. It MUST refuse a user any other key or button that another
 user holds, since pressing it again would do nothing. It sends `Done` when the last user leaves.
 
+A press that is `Skipped` holds nothing down, for any user. What was down before it still is. The shown side MUST let go of a button wherever
+the input says it is, even where that is on no display. The viewer MUST NOT tell a user that a press was done before the press that it stands
+on was.
+
 A key held down can repeat on the shown computer, and go on doing so until a loss is noticed. So a user's keyboard SHOULD send a key that
 repeats as pressed and released each time it does, and hold down only keys such as Shift and Control. A mouse button held as the connection
 is lost is released where the pointer last was.

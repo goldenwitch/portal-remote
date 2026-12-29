@@ -25,6 +25,10 @@ pub type ViewerInput = Arc<Grip>;
 /// The longest text that can be sent at once, in bytes.
 const TEXT: usize = 65536;
 
+/// How many inputs, and how many bytes of text, can be on their way before more are refused.
+const BEHIND: u64 = 1024;
+const BEHIND_TEXT: usize = 1 << 20;
+
 /// The most displays that can be shown at once, which is `remote.contract`'s limit on `picture`.
 const SHOWN: usize = 16;
 
@@ -230,7 +234,7 @@ impl<S: Session> Viewer<S> {
         let mut pictures = locked(&self.pictures);
         let shown = pictures.values().filter(|it| it.receiver_count() > 0);
         let full = shown.count() >= SHOWN;
-        let seen = match pictures.get(display) {
+        let mut seen = match pictures.get(display) {
             Some(shared) if !full || shared.receiver_count() > 0 => shared.subscribe(),
             _ if full => {
                 let ended = format!("no more than {SHOWN} displays can be shown at once");
@@ -253,6 +257,8 @@ impl<S: Session> Viewer<S> {
                 seen
             }
         };
+        // What there is of it already is news to this user.
+        seen.mark_changed();
         Picture {
             seen,
             presence: self.presence.subscribe(),
@@ -654,16 +660,23 @@ pub struct Grip {
     added: Notify,
 }
 
+type Told = oneshot::Sender<Result<(), Unarrived>>;
+
 #[derive(Default)]
 struct Queue {
-    waiting: VecDeque<Input>,
-    /// How many inputs have been put in the queue, in all.
+    /// What is to be sent, and who sent it.
+    waiting: VecDeque<(u64, Input)>,
+    /// How many bytes of text are among it.
+    text: usize,
+    /// How many inputs have been put in the queue, in all, and how many the computer is done with.
     count: u64,
-    /// Who waits to be told of each input that the computer has not said it is done with, by its place.
-    arrivals: BTreeMap<u64, Vec<oneshot::Sender<Result<(), Unarrived>>>>,
-    /// What each user holds down.
-    users: HashMap<u64, BTreeSet<Held>>,
+    taken: u64,
+    /// Who waits to be told of each input that the computer is not known to be done with, by its place.
+    arrivals: BTreeMap<u64, Vec<Told>>,
+    users: BTreeSet<u64>,
     last_user: u64,
+    /// The keys and buttons that are down, or on their way down.
+    down: HashMap<Held, Down>,
     /// Nothing more goes in.
     closed: bool,
     /// Why the computer takes no more, once it doesn't.
@@ -672,57 +685,105 @@ struct Queue {
     at: Option<crate::Point>,
 }
 
+/// A key or button that is down, or on its way down.
+struct Down {
+    /// The users who hold it.
+    users: BTreeSet<u64>,
+    /// The place of the input that presses it.
+    press: u64,
+}
+
 impl Queue {
     /// Tells those who wait for the inputs before `place` that each was done.
     fn done_before(&mut self, place: u64) {
+        let place = place.min(self.count.saturating_add(1));
+        self.taken = self.taken.max(place.saturating_sub(1));
         let left = self.arrivals.split_off(&place);
-        for arrival in std::mem::replace(&mut self.arrivals, left)
+        for told in std::mem::replace(&mut self.arrivals, left)
             .into_values()
             .flatten()
         {
-            let _ = arrival.send(Ok(()));
+            let _ = told.send(Ok(()));
         }
     }
 
-    /// Whether a user other than `user` holds `held`.
-    fn held_by_another(&self, user: u64, held: Held) -> bool {
-        let mut others = self.users.iter().filter(|(other, _)| **other != user);
-        others.any(|(_, holds)| holds.contains(&held))
+    /// Whether what is on its way is more than the computer keeps up with. Letting go of something never waits:
+    /// there is one for each press.
+    fn is_behind(&self) -> bool {
+        self.count - self.taken >= BEHIND || self.text >= BEHIND_TEXT
     }
 
-    fn holders(&self, held: Held) -> usize {
-        self.users
-            .values()
-            .filter(|user| user.contains(&held))
-            .count()
-    }
-
-    /// Puts `input` in the queue, and gives its number.
-    fn put(&mut self, input: Input) -> u64 {
+    /// Puts `input` in the queue for `user`, and gives its place.
+    fn put(&mut self, user: u64, input: Input) -> u64 {
         if let Some(at) = input.at() {
             self.at = Some(at.clone());
         }
-        // Of moves still waiting one after another, the last is the one that matters.
-        if let (Input::Move(_), Some(last @ Input::Move(_))) = (&input, self.waiting.back_mut()) {
+        // Of one user's moves waiting one after another, the last is the one that matters.
+        if let (Input::Move(_), Some((last_user, last @ Input::Move(_)))) =
+            (&input, self.waiting.back_mut())
+            && *last_user == user
+        {
             *last = input;
-        } else {
-            self.waiting.push_back(input);
-            self.count += 1;
+            return self.count;
         }
+        if let Input::Text(text) = &input {
+            self.text += text.len();
+        }
+        self.waiting.push_back((user, input));
+        self.count += 1;
         self.count
     }
 
-    /// Lets go of `held` for `user`, and releases it once no user holds it.
-    fn let_go(&mut self, user: u64, held: Held, release: Option<Input>) {
-        let had = self
-            .users
-            .get_mut(&user)
-            .is_some_and(|user| user.remove(&held));
-        if had
-            && self.holders(held) == 0
-            && let Some(release) = release
-        {
-            self.put(release);
+    /// The next to send.
+    fn next(&mut self) -> Option<Input> {
+        let (_, input) = self.waiting.pop_front()?;
+        if let Input::Text(text) = &input {
+            self.text -= text.len();
+        }
+        Some(input)
+    }
+
+    /// What tells of the input at `place`.
+    fn arrival(&mut self, place: u64) -> Arrival {
+        let (told, arrival) = oneshot::channel();
+        if place <= self.taken {
+            let _ = told.send(Ok(()));
+        } else {
+            let others = self.arrivals.entry(place).or_default();
+            // Those no one waits for are let go of, now and then: many moves can be one input.
+            if others.len() == others.capacity() {
+                others.retain(|told| !told.is_closed());
+            }
+            others.push(told);
+        }
+        Arrival(arrival)
+    }
+
+    /// Has `user` press `held`, by `input` unless it is down already, and gives the place of what presses it.
+    fn press(&mut self, user: u64, held: Held, input: Input) -> u64 {
+        if let Some(down) = self.down.get_mut(&held) {
+            down.users.insert(user);
+            return down.press;
+        }
+        let press = self.put(user, input);
+        let users = BTreeSet::from([user]);
+        self.down.insert(held, Down { users, press });
+        press
+    }
+
+    /// Has `user` let go of `held`, by `release` once no user holds it, and gives the place of what lets it go, or
+    /// one that is done if there is nothing to do.
+    fn let_go(&mut self, user: u64, held: Held, release: Option<Input>) -> u64 {
+        let last = self
+            .down
+            .get_mut(&held)
+            .is_some_and(|down| down.users.remove(&user) && down.users.is_empty());
+        if last {
+            self.down.remove(&held);
+        }
+        match release {
+            Some(release) if last => self.put(user, release),
+            _ => 0,
         }
     }
 }
@@ -736,7 +797,7 @@ impl Grip {
         }
         queue.last_user += 1;
         let user = queue.last_user;
-        queue.users.insert(user, BTreeSet::new());
+        queue.users.insert(user);
         Some(Hands {
             grip: self.clone(),
             user,
@@ -748,7 +809,7 @@ impl Grip {
         let mut queue = locked(&self.queue);
         queue.closed = true;
         queue.waiting.clear();
-        queue.users.clear();
+        queue.down.clear();
         queue.stopped.get_or_insert_with(|| why.to_owned());
         for arrival in std::mem::take(&mut queue.arrivals).into_values().flatten() {
             let _ = arrival.send(Err(Unarrived::Stopped(why.to_owned())));
@@ -766,6 +827,9 @@ impl Grip {
     fn skipped(&self, place: u64, why: &str) {
         let mut queue = locked(&self.queue);
         queue.done_before(place);
+        // A press that was not done holds nothing down, for anyone.
+        queue.down.retain(|_, down| down.press != place);
+        queue.taken = queue.taken.max(place.min(queue.count));
         for arrival in queue.arrivals.remove(&place).into_iter().flatten() {
             let _ = arrival.send(Err(Unarrived::NotDone(why.to_owned())));
         }
@@ -777,8 +841,20 @@ async fn take<S: Session>(
     joined: &Joined<S>,
     sessions: Sessions<S>,
 ) -> Result<(Arc<Grip>, Hands), NotTaken> {
+    let losses = joined.connection.up().await.ok_or(NotTaken::Apart)?;
+    tokio::select! {
+        () = joined.connection.broken_since(losses) => Err(NotTaken::Lost),
+        taken = take_since(joined, sessions, losses) => taken,
+    }
+}
+
+/// Takes control over a connection that has been lost `losses` times. Dropped part-way, it leaves nothing open.
+async fn take_since<S: Session>(
+    joined: &Joined<S>,
+    sessions: Sessions<S>,
+    losses: u64,
+) -> Result<(Arc<Grip>, Hands), NotTaken> {
     let (kinds, connection, session) = (&joined.kinds, joined.connection.clone(), joined.number);
-    let losses = connection.up().await.ok_or(NotTaken::Apart)?;
     // The shown side takes one at a time, and tells one's inputs from another's by its number.
     let number = next_number();
     let opened = kinds
@@ -786,11 +862,7 @@ async fn take<S: Session>(
         .open_awaited_when_room(remote::Control { number }, ())
         .await;
     let mut answers = Open::new(kinds, opened.map_err(|_| NotTaken::Apart)?);
-    let answer = tokio::select! {
-        () = connection.broken_since(losses) => return Err(NotTaken::Lost),
-        answer = answers.next() => answer,
-    };
-    match answer {
+    match answers.next().await {
         Ok(control::Received::Taking) => {}
         Ok(control::Received::Refused(no)) => return Err(NotTaken::Refused(no.reason)),
         _ => return Err(NotTaken::Apart),
@@ -838,7 +910,7 @@ impl Source<input::Sending> for Sender {
             loop {
                 {
                     let mut queue = locked(&self.0.queue);
-                    if let Some(input) = queue.waiting.pop_front() {
+                    if let Some(input) = queue.next() {
                         return Ok(said(input));
                     }
                     if queue.closed {
@@ -895,8 +967,11 @@ pub struct Hands {
 pub enum NotSent {
     /// It is somewhere on a display whose name is longer than any display's, 256 bytes.
     NoSuchDisplay,
-    /// Another user holds this key or button down. Only Shift, Control, Alt and Super can be held by several.
+    /// This key or button is held down already, by another user, or by this one where it is a tap. Only Shift,
+    /// Control, Alt and Super can be held by several.
     Held,
+    /// More is on its way than the computer keeps up with. It can be sent once some of that has arrived.
+    Behind,
     /// It is text of more than 65,536 bytes.
     TooLong,
     /// The computer stopped taking inputs or the connection was lost, and why. [`Viewer::hands`] asks again.
@@ -907,7 +982,8 @@ impl fmt::Display for NotSent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoSuchDisplay => f.write_str("the computer has no such display"),
-            Self::Held => f.write_str("another user is holding this key or button down"),
+            Self::Held => f.write_str("this key or button is already held down"),
+            Self::Behind => f.write_str("the computer is still doing what was sent before"),
             Self::TooLong => write!(f, "text of more than {TEXT} bytes can't be sent at once"),
             Self::Stopped(why) => write!(f, "the computer stopped taking input: {why}"),
         }
@@ -917,7 +993,8 @@ impl fmt::Display for NotSent {
 impl std::error::Error for NotSent {}
 
 impl Hands {
-    /// Sends `input`. Shift, Control, Alt or Super that another user holds too stays down until each lets it go.
+    /// Sends `input`. Shift, Control, Alt or Super that another user holds too stays down until each lets it go. Of
+    /// moves that wait to be sent, one that this user's next has overtaken is told as that one is.
     ///
     /// # Errors
     ///
@@ -929,74 +1006,46 @@ impl Hands {
         if matches!(&input, Input::Text(text) if text.len() > TEXT) {
             return Err(NotSent::TooLong);
         }
-        let holds = input.holds();
-        let presses = match (holds, &input) {
-            (Some((held, true)), _) => Some(held),
-            (None, Input::Tap { code }) => Some(Held::Key(*code)),
-            _ => None,
-        };
         let mut queue = locked(&self.grip.queue);
         if queue.closed {
             return Err(NotSent::Stopped(queue.stopped.clone().unwrap_or_default()));
         }
-        // A press of what is down already would do nothing, and so would the letting go.
-        if presses.is_some_and(|held| !held.is_shared() && queue.held_by_another(self.user, held)) {
-            return Err(NotSent::Held);
-        }
-        let before = queue.count;
-        match (holds, input) {
-            (Some((held, true)), input) => {
-                let first = queue.holders(held) == 0;
-                queue.users.entry(self.user).or_default().insert(held);
-                if first {
-                    queue.put(input);
+        let place = match (input.holds(), input) {
+            (Some((held, false)), release) => queue.let_go(self.user, held, Some(release)),
+            _ if queue.is_behind() => return Err(NotSent::Behind),
+            (Some((held, true)), press) => {
+                // Pressing what another holds would do nothing, and so would letting it go.
+                let down = queue.down.get(&held);
+                if down.is_some_and(|down| !held.is_shared() && !down.users.contains(&self.user)) {
+                    return Err(NotSent::Held);
                 }
+                queue.press(self.user, held, press)
             }
-            (Some((held, false)), input) => queue.let_go(self.user, held, Some(input)),
             (None, Input::Tap { code }) => {
-                // One that is held down is down already.
-                if queue.holders(Held::Key(code)) == 0 {
-                    queue.put(Input::Key { code, down: true });
-                    queue.put(Input::Key { code, down: false });
+                if queue.down.contains_key(&Held::Key(code)) {
+                    return Err(NotSent::Held);
                 }
+                // What counts is whether it was pressed.
+                let press = queue.put(self.user, Input::Key { code, down: true });
+                queue.put(self.user, Input::Key { code, down: false });
+                press
             }
-            (None, input) => {
-                let coalesced = queue.put(input) == before;
-                return Ok(self.arrival(queue, before + u64::from(!coalesced)));
-            }
-        }
-        let place = queue.count;
-        if place == before {
-            // There was nothing to do.
-            let (done, arrival) = oneshot::channel();
-            let _ = done.send(Ok(()));
-            return Ok(Arrival(arrival));
-        }
-        // Of a tap, what counts is whether it was pressed.
-        Ok(self.arrival(queue, before + 1))
-    }
-
-    /// What tells of the input at `place` in the queue.
-    fn arrival(&self, mut queue: MutexGuard<'_, Queue>, place: u64) -> Arrival {
-        let (told, arrival) = oneshot::channel();
-        queue.arrivals.entry(place).or_default().push(told);
+            (None, input) => queue.put(self.user, input),
+        };
+        let arrival = queue.arrival(place);
         drop(queue);
         self.grip.added.notify_one();
-        Arrival(arrival)
+        Ok(arrival)
     }
 }
 
 impl Drop for Hands {
     fn drop(&mut self) {
         let mut queue = locked(&self.grip.queue);
-        let held: Vec<_> = queue
-            .users
-            .get(&self.user)
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
-        for held in held {
+        let holds = queue.down.iter();
+        let holds = holds.filter(|(_, down)| down.users.contains(&self.user));
+        let holds: Vec<_> = holds.map(|(held, _)| *held).collect();
+        for held in holds {
             let release = held.release(queue.at.as_ref());
             queue.let_go(self.user, held, release);
         }

@@ -56,7 +56,8 @@ pub trait System: Send + Sync + 'static {
     /// Why it can't, for a person to read.
     fn open(&self, display: &str) -> impl Future<Output = Result<Self::Capture, String>> + Send;
 
-    /// Does `input` here. Text comes out as it is, whatever keys are held down. What this returns is dropped
+    /// Does `input` here. Text comes out as it is, whatever keys are held down, and a button is let go wherever it
+    /// is said to be. What this returns is dropped
     /// when the viewer is stopped, which cuts the input short, such as long text part-way.
     ///
     /// # Errors

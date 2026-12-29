@@ -551,27 +551,31 @@ impl<Y: System> Hands<Y> {
         let done = match input {
             Err(why) => Err(NotDone::This(why.to_owned())),
             Ok(input) => {
-                if let Some(at) = input.at() {
-                    holding.at = Some(at.clone());
-                }
-                let holds = input.holds();
+                let (at, holds) = (input.at().cloned(), input.holds());
                 // Noted as held before it is pressed, and let go once it is released: one cut short is
                 // released again.
-                if let Some((held, true)) = holds {
-                    holding.held.insert(held);
-                }
+                let pressed = holds.filter(|(_, down)| *down).map(|(held, _)| held);
+                let newly = pressed.filter(|held| holding.held.insert(*held));
                 let done = tokio::select! {
                     biased;
                     why = stopped(self.standing.clone()) => Err(NotDone::All(why)),
                     why = grip.over() => Err(NotDone::All(why)),
                     done = self.system.act(input) => done,
                 };
-                // One that was not done is not held, whether it was to press or to let go.
                 match (&done, holds) {
-                    (Ok(()), Some((held, false))) | (Err(NotDone::This(_)), Some((held, true))) => {
+                    (Ok(()), Some((held, false))) => {
                         holding.held.remove(&held);
                     }
+                    // What was down before a press that was not done still is.
+                    (Err(NotDone::This(_)), Some((_, true))) => {
+                        if let Some(held) = newly {
+                            holding.held.remove(&held);
+                        }
+                    }
                     _ => {}
+                }
+                if done.is_ok() && at.is_some() {
+                    holding.at = at;
                 }
                 done
             }
@@ -593,8 +597,9 @@ impl<Y: System> Hands<Y> {
         let at = holding.at.take();
         for held in std::mem::take(&mut holding.held) {
             if let Some(release) = held.release(at.as_ref()) {
-                // One that can't be released leaves the others to try.
-                let _ = self.system.act(release).await;
+                // One that can't be released leaves the others to try, even where the system panics.
+                let system = self.system.clone();
+                let _ = tokio::spawn(async move { system.act(release).await }).await;
             }
         }
     }
