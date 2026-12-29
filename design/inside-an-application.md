@@ -56,7 +56,7 @@ sharing.released().await;            // before the program exits, so that no key
 
 `system` is a [`System`](../src/system.rs) for the kind of computer it is, and all that differs between one kind and another.
 [`linux::Linux`](../src/linux.rs) is for a Linux computer that shows its console, such as Portal Rescue's, and needs root. There a mouse
-selects and pastes text, or clicks in a program that takes one, such as an editor. Another kind, such as a desktop, needs a `System` of its
+selects and pastes text, or clicks in a program that asks the console for one. Another kind, such as a desktop, needs a `System` of its
 own, and nothing on the viewer's side changes.
 
 The viewer waits until `allow`, `stop` or `leave`. The application's own conversations don't. Dropping `sharing` does what `leave` does, so keep it for as long as the viewer

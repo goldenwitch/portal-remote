@@ -31,7 +31,7 @@ SECONDS = 90
 class Kind:
     """A machine: its graphics cards, the drivers its image has, and what the viewer is to be told of it."""
 
-    def __init__(self, cards, drivers=(), uefi=False, displays=1, dark=0, hidden=0, old=False, draws='', slow=False):
+    def __init__(self, cards, drivers=(), uefi=False, displays=1, dark=0, hidden=0, old=False, draws='', slow=False, turned=False):
         self.cards, self.drivers, self.uefi = cards, drivers, uefi
         # How many displays can be seen, and how many cards are told of that can't be.
         self.displays, self.hidden = displays, hidden
@@ -41,6 +41,8 @@ class Kind:
         self.slow = slow
         # Whether its driver is of the old kind, which no program can take the display over from.
         self.old = old
+        # Whether its console is drawn a quarter turned, as on a panel that is built in sideways.
+        self.turned = turned
         # Where in its memory the stand-in for a desktop draws.
         self.draws = draws
 
@@ -53,6 +55,7 @@ MACHINES = {
     'two cards': Kind(['VGA', 'bochs-display,id=second'], ['bochs'], displays=2, dark=1, slow=True),
     'two cards, one with no driver': Kind(['VGA', 'virtio-gpu-pci,id=second'], ['bochs'], hidden=1),
     'uefi, no driver for its card': Kind(['VGA'], uefi=True, slow=True),
+    'turned': Kind(['VGA'], ['bochs'], turned=True),
     'no uefi, no driver': Kind(['VGA'], displays=0, hidden=1),
     'no graphics': Kind([], displays=0),
 }
@@ -65,7 +68,7 @@ dmesg -n 1
 for module in $(sed -n 's/.*modules=\([^ ]*\).*/\1/p' /proc/cmdline | tr , ' '); do insmod /lib/modules/${module%%+*}.ko $(echo "$module" | sed -n 's/^[^+]*+//p'); done
 sleep 1; chvt 1
 printf '\033[2J\033[H\033[31mred \033[32mgreen \033[34mblue\033[0m on the console\n' >/dev/tty1
-(exec setsid sh -c 'while read -r line; do echo "TYPED $line" >/dev/ttyS0; done </dev/tty1') &
+(exec setsid sh -c 'echo $$ >/tmp/reader; while read -r line; do echo "TYPED $line" >/dev/ttyS0; done </dev/tty1') &
 mkfifo /asked
 while read -r line; do
   case $line in
@@ -78,6 +81,9 @@ while read -r line; do
     console) bench console ;;
     words) printf '\033[2J\033[10;11Halpha bravo charlie\033[25;61Hdelta echo\033[14;1H' >/dev/tty1; echo "DONE words" ;;
     told) printf '\033[?1000h' >/dev/tty1; echo "DONE told" ;;
+    deaf) kill -STOP $(cat /tmp/reader); echo "DONE deaf" ;;
+    heard) kill -CONT $(cat /tmp/reader); echo "DONE heard" ;;
+    fill) (printf '\033[2J\033[H'; for row in $(seq 29); do printf '%079d\r\n' $row; done) >/dev/tty1; echo "DONE fill" ;;
     untold) printf '\033[?1000l' >/dev/tty1; echo "DONE untold" ;;
     unplug*) for card in /sys/class/drm/card*-${line#unplug }; do echo off >$card/status; done; echo "DONE unplug" ;;
     events) bench events & ;;
@@ -144,7 +150,8 @@ class Machine:
             '-nodefaults', '-serial', 'stdio', '-qmp', f'unix:{self.folder}/qmp,server,nowait', '-no-reboot',
             '-kernel', kernel, '-initrd', initrd,
             # With no cursor on the console, which blinks, a still display is still.
-            '-append', f'console=ttyS0 console=tty0 quiet panic=-1 vt.global_cursor_default=0 {loads}',
+            '-append', f'console=ttyS0 console=tty0 quiet panic=-1 vt.global_cursor_default=0 {loads}'
+            + (' fbcon=rotate:1' if kind.turned else ''),
         ]
         for card in kind.cards:
             command += ['-device', card]
@@ -279,6 +286,8 @@ class Machine:
         display = self.first()
         self.select(display)
         # A program that has taken the console over is given a pointer instead.
+        heard = open(self.said.name).read()
+        self.check('BTN_LEFT' not in heard, 'a pointer was pressed as well as what is on the console')
         self.ask('graphics')
         on = ' '.join(self.ask(f'click {display} 0 0'))
         off = ' '.join(self.ask(f'click {display} 9999 0'))
@@ -293,28 +302,70 @@ class Machine:
         self.check(not clicks or 'ABS_X' in placed and 'ABS_Y' in placed, 'a second click was made wherever it was')
         self.check('NOT DONE' in off, 'a click past the edge was said to be made')
         self.check(('NOT DONE' in on) == (clicks == 0), 'what became of a click was not said')
-        self.ask('console')
+        # Pressed there and let go of once the console is back, it doesn't stay down.
+        heard = self.ask(f'down {display} 100 100') + self.ask('console') + self.ask(f'up {display} 100 100')
+        heard = ' '.join(heard + self.ask('text pointer'))
+        self.check(not clicks or heard.rfind('BTN_LEFT, 0') > heard.rfind('BTN_LEFT, 1'), 'a button was left down')
 
     def select(self, display):
         """Checks that text on the console is selected where it is, and pasted."""
-        def middle(row, column):
-            return f'{column * 8 - 4} {row * 16 - 8}'
+        wide = self.size()[0]
+
+        def middle(row, column, beside=0):
+            across, down = column * 8 - 4 + beside, row * 16 - 8
+            return f'{wide - 1 - down} {across}' if self.kind.turned else f'{across} {down}'
+
+        def pastes(text):
+            self.ask(f'paste {display} 0 0')
+            self.type('', arrives=text)
         self.ask('words')
         for row, first, last, text in ((10, 17, 21, 'bravo'), (25, 61, 65, 'delta'), (10, 15, 11, 'alpha')):
             self.ask(f'drag {display} {middle(row, first)} {middle(row, last)}')
-            self.ask(f'paste {display} 0 0')
-            self.type('', arrives=text)
-        # Clicked twice, it is the word.
-        for _ in range(2):
-            self.ask(f'click {display} {middle(10, 25)}')
-        self.ask(f'paste {display} 0 0')
-        self.type('', arrives='charlie')
+            pastes(text)
+        # Clicked twice, it is the word, though the hand moves a little. A click elsewhere leaves it selected.
+        self.ask(f'click {display} {middle(10, 25)}')
+        for what, beside in (('down', 0), ('move', 1), ('up', 1)):
+            self.ask(f'{what} {display} {middle(10, 25, beside)}')
+        for what, beside in (('down', 0), ('move', 1), ('up', 1)):
+            self.ask(f'{what} {display} {middle(20, 5, beside)}')
+        pastes('charlie')
+        # What is selected follows the pointer before the button is let go, and not after, even where a program took
+        # the console over meanwhile.
+        self.ask(f'down {display} {middle(10, 17)}')
+        self.ask(f'move {display} {middle(10, 21)}')
+        pastes('bravo')
+        self.ask('graphics')
+        self.ask(f'up {display} {middle(10, 21)}')
+        self.ask('console')
+        self.ask(f'move {display} {middle(10, 12)}')
+        pastes('bravo')
         self.check('NOT DONE' in ' '.join(self.ask(f'click {display} 9999 0')), 'a click past the edge was made')
         # A program that asks is told of the button and where, as terminals tell it.
         self.ask('told')
         self.ask(f'click {display} {middle(10, 17)}')
         self.type('', arrives='\x1b[M 1*\x1b[M#1*')
         self.ask('untold')
+        # A program that doesn't read can't take what is pasted, and holds nothing else up.
+        self.ask('fill')
+        self.ask(f'drag {display} {middle(1, 1)} {middle(29, 79)}')
+        self.ask('deaf')
+        began = time.monotonic()
+        told = [' '.join(self.ask(f'paste {display} 0 0')) for _ in range(4)]
+        self.check("isn't reading" in told[-1], f'it was told {told[-1]!r} of what no program read')
+        self.check(time.monotonic() - began < 15, 'a program that did not read held it up')
+        self.ask('heard')
+        # It reads what there is first: a console that is full takes no keys.
+        time.sleep(2)
+        said = self.ask('text enough', 'DONE text')
+        time.sleep(1)
+        said += self.ask('words')
+        self.check(any(line.startswith('TYPED') and 'enough' in line for line in said), 'nothing could be typed after that')
+
+    def size(self):
+        """How large the first display is."""
+        with open(self.said.name) as said:
+            line = next(line for line in said if line.startswith('display') and 'Ok(' in line)
+        return [int(n) for n in re.search(r'Ok\(\((\d+), (\d+)\)\)', line).groups()]
 
     def first(self):
         """The first display it was told of that can be seen."""

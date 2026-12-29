@@ -876,13 +876,14 @@ async fn control<S: Session>(
             let stopped = match taken {
                 Ok(mut taken) => {
                     tell(Control::Taken(taken.grip.clone()));
-                    tokio::select! {
-                                           () = joined.connection.broken_since(losses) => {
-                    taken.grip.stop(LOST);
-                    LOST.to_owned()
-                    }
-                                           why = taken.follow() => why,
-                                       }
+                    let why = tokio::select! {
+                        () = joined.connection.broken_since(losses) => LOST.to_owned(),
+                        why = taken.follow() => why,
+                    };
+                    // Said before anyone is told of their inputs, so that who asks again then waits for the next.
+                    tell(Control::Waiting(why.clone()));
+                    taken.grip.stop(&why);
+                    continue;
                 }
                 Err(NotTaken::Refused(why)) => return tell(Control::Refused(why)),
                 Err(NotTaken::Apart) if !joined.connection.unbroken_since(losses) => {
@@ -933,16 +934,14 @@ async fn take<S: Session>(joined: &Joined<S>) -> Result<Taken<S>, NotTaken> {
 impl<S: Session> Taken<S> {
     /// Tells what becomes of each input, until the computer takes no more, and why it doesn't.
     async fn follow(&mut self) -> String {
-        let why = loop {
+        loop {
             match self.answers.next().await {
                 Ok(control::Received::Took(took)) => self.grip.took(took.through),
                 Ok(control::Received::Skipped(it)) => self.grip.skipped(it.place, &it.reason),
-                Ok(control::Received::Stopped(stopped)) => break stopped.reason,
-                _ => break "the session ended".to_owned(),
+                Ok(control::Received::Stopped(stopped)) => return stopped.reason,
+                _ => return "the session ended".to_owned(),
             }
-        };
-        self.grip.stop(&why);
-        why
+        }
     }
 }
 

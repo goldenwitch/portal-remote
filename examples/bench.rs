@@ -6,7 +6,7 @@
 //! `<file>-<display>.ppm` once it stops changing, keeping the picture for the next time. `gone <display>` waits
 //! for a kept picture to end. `text <text>` types it and Enter, `tap <usage>` a key, and `click <display> <x> <y>`
 //! clicks there. `drag <display> <x> <y> <x> <y>` drags with the left button, and `paste <display> <x> <y>` clicks the
-//! right one. `press <usage>` and `release <usage>` hold a key down. `stop` ends the sharing.
+//! right one. `down`, `move` and `up` do the parts of a drag. `press <usage>` and `release <usage>` hold a key down. `stop` ends the sharing.
 //!
 //! `bench desktop [<x> <y>]` stands in for a desktop instead: it takes over every display, and draws on each
 //! from its own memory, starting at `x`, `y` of it. It ends once there is a file `/tmp/end`. `bench events` says what
@@ -210,6 +210,12 @@ mod linux {
                 "click" => press(&viewer, rest, Button::Left).await,
                 "paste" => press(&viewer, rest, Button::Right).await,
                 "drag" => press(&viewer, rest, Button::Left).await,
+                "down" | "up" => {
+                    let (at, button) = (places(rest).remove(0), Button::Left);
+                    let down = what == "down";
+                    done(&viewer, Input::Button { at, button, down }).await;
+                }
+                "move" => done(&viewer, Input::Move(places(rest).remove(0))).await,
                 "stop" => {
                     sharing.stop("the bench is over");
                     sharing.released().await;
@@ -226,6 +232,8 @@ mod linux {
 
     /// Sends an input, and says why if it was not done.
     async fn done(viewer: &Viewer<Memory>, input: Input) {
+        // One that the computer gave up on ends the inputs, and they are taken again at once.
+        viewer.ready().await.expect("let in");
         let sent = viewer.send(input).expect("sent");
         if let Err(why) = sent.arrived().await {
             println!("NOT DONE {why}");
@@ -240,8 +248,8 @@ mod linux {
         println!("ENDED {:?}", picture.latest().ended);
     }
 
-    /// Presses a button at one place, and lets it go there or at another.
-    async fn press(viewer: &Viewer<Memory>, at: &str, button: Button) {
+    /// A display, and one or more places on it.
+    fn places(at: &str) -> Vec<Point> {
         let mut parts = at.split(' ');
         let display = parts.next().expect("a display");
         let numbers: Vec<u64> = parts.map(|n| n.parse().expect("x or y")).collect();
@@ -250,7 +258,12 @@ mod linux {
             x: at[0],
             y: at[1],
         });
-        let places: Vec<_> = places.collect();
+        places.collect()
+    }
+
+    /// Presses a button at one place, and lets it go there or at another.
+    async fn press(viewer: &Viewer<Memory>, at: &str, button: Button) {
+        let places = places(at);
         let (from, to) = (&places[0], &places[places.len() - 1]);
         let button = |at: &Point, down| {
             let at = at.clone();

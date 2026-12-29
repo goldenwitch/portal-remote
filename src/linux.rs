@@ -133,12 +133,15 @@ impl Screens {
         });
     }
 
-    /// Whether a place is on a display that is shown, or why not.
-    fn is_on(&self, at: &Point) -> Result<(), String> {
+    /// Where on a display that is shown a point is, or why it is on none.
+    fn place(&self, at: &Point) -> Result<console::Place, String> {
         let displays = self.displays.borrow();
         let display = displays.iter().find(|it| it.name == at.display);
         match display.map(|display| &display.size) {
-            Some(Ok((width, height))) if at.x < *width && at.y < *height => Ok(()),
+            Some(Ok(size)) if at.x < size.0 && at.y < size.1 => Ok(console::Place {
+                at: (at.x, at.y),
+                size: *size,
+            }),
             Some(Ok(_)) => Err("it is past the display's edge".to_owned()),
             _ => Err(format!("there is no display {}", at.display)),
         }
@@ -241,24 +244,36 @@ impl System for Linux {
     }
 
     async fn act(&self, input: Input) -> Result<(), NotDone> {
-        if let Some(at) = input.at()
-            && fbdev::console_is_shown()
-            && !self.lets_go_of_pointer(&input).await
-        {
-            let lets_go = matches!(input, Input::Button { down: false, .. });
-            let on = self.screens.is_on(at);
-            let place = (at.x, at.y);
+        if let Some(at) = input.at() {
             let mut mouse = self.mouse.lock().await;
-            let done = match input {
-                // A button that is let go is let go wherever it is.
-                _ if !lets_go && on.is_err() => on,
-                Input::Button { button, down, .. } => mouse.pressed(place, button, down),
-                Input::Scroll { .. } => {
-                    Err("the console has nothing for the wheel to turn".to_owned())
-                }
-                _ => mouse.moved(place),
-            };
-            return done.map_err(NotDone::This);
+            if fbdev::console_is_shown() && !self.lets_go_of_pointer(&input).await {
+                let on = self.screens.place(at);
+                return match input {
+                    // A button that is let go is let go wherever it is.
+                    Input::Button {
+                        button,
+                        down: false,
+                        ..
+                    } => {
+                        match on {
+                            Ok(place) => mouse.released(place, button),
+                            Err(_) => mouse.let_go(),
+                        }
+                        Ok(())
+                    }
+                    Input::Button { button, .. } => {
+                        mouse.pressed(on.map_err(NotDone::This)?, button).await
+                    }
+                    Input::Scroll { .. } => {
+                        let why = "the console has nothing for the wheel to turn";
+                        Err(NotDone::This(why.to_owned()))
+                    }
+                    _ => on
+                        .and_then(|place| mouse.moved(place))
+                        .map_err(NotDone::This),
+                };
+            }
+            mouse.let_go();
         }
         let aim = input.at().map(|at| {
             let found = locked(&self.screens.aims).get(&at.display).copied();

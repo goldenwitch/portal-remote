@@ -175,3 +175,14 @@ async fn all_that_is_held_is_released_once_whatever_came_last() {
     let released = [key(4, false), left(7, false)];
     assert_eq!(computer.done(), [&sent[..], &released].concat());
 }
+
+/// Whoever is told that the computer gave up on an input can go on once it is ready, at whatever moment they ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_goes_on_as_soon_as_it_is_ready_again() {
+    let (viewer, _computer, _shared) = let_in().await;
+    for _ in 0..200 {
+        viewer.ready().await.unwrap();
+        let failed = viewer.send(Input::Text("crash".to_owned())).expect("ready");
+        assert!(failed.arrived().await.is_err());
+    }
+}
