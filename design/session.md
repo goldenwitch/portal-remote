@@ -5,8 +5,8 @@ A viewer sees another computer's displays and uses its keyboard and pointer. The
 talk over one Portal session, in the conversations of [`remote.contract`](../remote.contract), whose comments say what each
 message carries. This says when each side sends them, and what it does about the ones it receives.
 
-The viewer opens every conversation. As it takes up a session it opens `displays`. It opens a `picture` for each display its application
-shows, and `control` and then `input` when the application wants to use the computer. [The vocabulary](vocabulary.md) defines the words.
+The viewer opens every conversation. As it takes up a session it opens `displays` and `control`, and `input` once it has had `Taking`. It
+opens a `picture` for each display its application shows. [The vocabulary](vocabulary.md) defines the words.
 
 ## Letting the viewer in
 
@@ -30,7 +30,8 @@ too late, so each side acts when its own Portal says that the connection is lost
 
 - The shown side MUST end the control, as [below](#inputs).
 - The viewer MUST cancel each `picture`, `control` and `input`, and tell its application that the pictures are out of date.
-- Once its Portal says that the connection is back, the viewer opens a new `picture` for each display its application still shows.
+- Once its Portal says that the connection is back, the viewer opens a new `control`, and a new `picture` for each display its application
+  still shows.
 
 A connection can be lost and found again before a side looks. It MUST act on that loss too, so it counts losses rather than asking
 whether the connection is up.
@@ -68,8 +69,7 @@ the last picture.
   and when `control` or `input` ends. It MUST then release each key and button held down, ignore what arrives in that `input`, and, if
   `control` is still open, send the last `Took` and then `Stopped`.
 - After `Stopped`, the viewer MUST cancel the `input`, and tell its application that the inputs that weren't in a `Took` may not have been
-  done. Nothing is held any more. An application that wants to go on asks again, and the viewer opens a new `control`.
-- The viewer sends `Done` when its application lets go of the keyboard and pointer.
+  done. It then opens a new `control`, unless it has been `Refused` one in the session.
 
 A press that is `Skipped` holds nothing down that wasn't, and what is released by an input that is `Skipped` is still held. The shown side
 MUST let go of a button wherever the input says it is, even where that is on no display.

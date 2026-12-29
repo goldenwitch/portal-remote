@@ -7,7 +7,7 @@ use portal::Portal;
 use portal_dropspot::testing::{Community, settings};
 use portal_remote::{Connection, NotSent, Presence, Viewer, remote, shown};
 
-use crate::support::{Computer, image, is, key, until};
+use crate::support::{Computer, image, is, key, ready, until};
 
 #[tokio::test(start_paused = true)]
 async fn a_display_is_seen_and_a_key_pressed_over_a_portal() {
@@ -33,8 +33,8 @@ async fn a_display_is_seen_and_a_key_pressed_over_a_portal() {
 
     let mut picture = viewer.picture("main");
     until(&mut picture, |latest| is(latest, &image(100, 70, 1))).await;
-    let hands = within(viewer.hands()).await.expect("let in");
-    let pressed = hands.send(key(4, true)).expect("sent");
+    ready(&viewer).await;
+    let pressed = viewer.send(key(4, true)).expect("sent");
     within(pressed.arrived()).await.expect("arrived");
     assert_eq!(computer.done(), [key(4, true)]);
 
@@ -49,8 +49,11 @@ async fn a_display_is_seen_and_a_key_pressed_over_a_portal() {
     assert_eq!(*presence.borrow(), Presence::Here);
     assert_eq!(computer.done(), [key(4, false)]);
     let lost = "the connection was lost".to_owned();
-    assert_eq!(hands.send(key(5, true)).err(), Some(NotSent::Stopped(lost)));
-    let hands = within(viewer.hands()).await.expect("let in");
-    let pressed = hands.send(key(5, true)).expect("sent");
+    assert_eq!(
+        viewer.send(key(5, true)).err(),
+        Some(NotSent::Stopped(lost))
+    );
+    ready(&viewer).await;
+    let pressed = viewer.send(key(5, true)).expect("sent");
     within(pressed.arrived()).await.expect("arrived");
 }

@@ -77,15 +77,21 @@ viewer.join(running.remote.clone(), connection);
 viewer.leave();                      // before closing the side
 ```
 
-A picture that is kept is shown again in the next session, once the viewer is let in. `viewer.hands()` gives the keyboard and pointer, to
-one at a time, until they are dropped or the connection is lost. Then the application asks for them again. Where an application has several
-ways to use the computer, such as a page and commands, it passes all that they do to the same hands.
+A picture that is kept is shown again in the next session, once the viewer is let in.
 
-Sending says whether the computer did an input, and if not, why. It is refused as `Behind` while the computer has 256 yet to do. The
+```rust
+viewer.ready().await?;               // once the computer takes inputs
+viewer.send(Input::Tap { code: 4 })?.arrived().await?;
+viewer.release();                    // lets go of what is held down
+```
+
+`arrived` says whether the computer did an input, and if not, why. While the connection is lost nothing can be sent, and what was sent
+before may not have been done. Once it is back the computer takes inputs again with nothing held down, so a script SHOULD stop at the
+first input that didn't arrive. An input is refused as `Behind` while the computer has 256 yet to do. The
 application SHOULD then say that the computer isn't answering, since keys left out of what someone types make it something else.
 
 ## With a page
 
 A page is reached over the application's own connection, which can break while the session goes on, as when a phone sleeps.
-Portal Remote can't see that connection. The application MUST drop the hands when the page closes, or when it
-finds that it can't reach it. Dropping them releases what is held down.
+Portal Remote can't see that connection. The application MUST call `viewer.release()` when the page
+closes, or when it finds that it can't reach it, so that no key is left down.

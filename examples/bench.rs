@@ -156,9 +156,7 @@ mod linux {
     use contracts_behaviors::testing::sides_as;
     use contracts_portal::memory::Memory;
     use portal_remote::linux::Linux;
-    use portal_remote::{
-        Button, Connection, Hands, Image, Input, Picture, Point, Viewer, remote, shown,
-    };
+    use portal_remote::{Button, Connection, Image, Input, Picture, Point, Viewer, remote, shown};
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::time::{Instant, sleep, timeout};
 
@@ -174,7 +172,7 @@ mod linux {
         let viewing = Viewer::<Memory>::bindings().run(one).expect("bindings");
         viewer.join(viewing.kinds(), connection);
         sharing.allow();
-        let hands = viewer.hands().await.expect("hands");
+        viewer.ready().await.expect("let in");
         let mut pictures = HashMap::new();
 
         println!("READY");
@@ -184,13 +182,13 @@ mod linux {
             match what {
                 "see" => see(&viewer, &mut pictures, rest).await,
                 "gone" => gone(&mut pictures, rest).await,
-                "text" => done(&hands, Input::Text(format!("{rest}\n"))).await,
-                "tap" => done(&hands, Input::Tap { code: usage(rest) }).await,
+                "text" => done(&viewer, Input::Text(format!("{rest}\n"))).await,
+                "tap" => done(&viewer, Input::Tap { code: usage(rest) }).await,
                 "press" | "release" => {
                     let (code, down) = (usage(rest), what == "press");
-                    done(&hands, Input::Key { code, down }).await;
+                    done(&viewer, Input::Key { code, down }).await;
                 }
-                "click" => click(&hands, rest).await,
+                "click" => click(&viewer, rest).await,
                 "stop" => {
                     sharing.stop("the bench is over");
                     sharing.released().await;
@@ -206,8 +204,8 @@ mod linux {
     }
 
     /// Sends an input, and says why if it was not done.
-    async fn done(hands: &Hands, input: Input) {
-        let sent = hands.send(input).expect("sent");
+    async fn done(viewer: &Viewer<Memory>, input: Input) {
+        let sent = viewer.send(input).expect("sent");
         if let Err(why) = sent.arrived().await {
             println!("NOT DONE {why}");
         }
@@ -221,7 +219,7 @@ mod linux {
         println!("ENDED {:?}", picture.latest().ended);
     }
 
-    async fn click(hands: &Hands, at: &str) {
+    async fn click(viewer: &Viewer<Memory>, at: &str) {
         let mut parts = at.split(' ');
         let mut part = || parts.next().expect("a display, x and y");
         let at = Point {
@@ -231,7 +229,7 @@ mod linux {
         };
         for down in [true, false] {
             let (at, button) = (at.clone(), Button::Left);
-            done(hands, Input::Button { at, button, down }).await;
+            done(viewer, Input::Button { at, button, down }).await;
         }
     }
 

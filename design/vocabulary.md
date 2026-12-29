@@ -15,5 +15,4 @@
 - **Picture**: a display's pixels, as the viewer has them.
 - **Input**: a key or button pressed or released, text typed, the pointer moved, or the wheel turned.
 - **Control**: the `control` conversation, and the inputs with its number. The viewer has one at a time.
-- **Hands**: the application's hold on a control, through which it sends inputs.
 - **Let in**: allowed by the shown side's application to see and use the computer.

@@ -5,30 +5,30 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use contracts_behaviors::testing::{idle, within};
-use portal_remote::{NotSent, NotTaken, Presence, Unarrived};
+use portal_remote::{NotSent, Presence, Unarrived};
 
-use crate::support::{image, is, key, let_in, session, until};
+use crate::support::{image, is, key, let_in, ready, session, until};
 
 const LOST: &str = "the connection was lost";
 
 #[tokio::test(start_paused = true)]
 async fn keys_are_released_and_what_was_sent_meanwhile_is_never_done() {
     let (viewer, computer, shared) = let_in().await;
-    let hands = within(viewer.hands()).await.expect("let in");
-    hands.send(key(4, true)).expect("sent");
+    ready(&viewer).await;
+    viewer.send(key(4, true)).expect("sent");
     idle().await;
     assert_eq!(computer.done(), [key(4, true)]);
 
     shared.cut();
     // The viewer cannot tell yet, so this is on its way.
-    let blind = hands.send(key(0x28, true)).expect("sent");
+    let blind = viewer.send(key(0x28, true)).expect("sent");
     shared.shown_notices();
     idle().await;
     assert_eq!(computer.done(), [key(4, false)], "with no connection");
     shared.viewer_notices();
     idle().await;
     assert_eq!(*viewer.presence().borrow(), Presence::Lost);
-    let late = hands.send(key(5, true)).err();
+    let late = viewer.send(key(5, true)).err();
     assert_eq!(late, Some(NotSent::Stopped(LOST.to_owned())));
     assert_eq!(
         within(blind.arrived()).await,
@@ -39,8 +39,8 @@ async fn keys_are_released_and_what_was_sent_meanwhile_is_never_done() {
     idle().await;
     assert_eq!(computer.done(), [], "the late key is never pressed");
     // And they carry on.
-    let hands = within(viewer.hands()).await.expect("let in");
-    let pressed = hands.send(key(5, true)).expect("sent");
+    ready(&viewer).await;
+    let pressed = viewer.send(key(5, true)).expect("sent");
     within(pressed.arrived()).await.expect("arrived");
     assert_eq!(computer.done(), [key(5, true)]);
 }
@@ -49,8 +49,8 @@ async fn keys_are_released_and_what_was_sent_meanwhile_is_never_done() {
 #[tokio::test(start_paused = true)]
 async fn a_loss_only_the_viewer_notices_releases_what_is_held() {
     let (viewer, computer, shared) = let_in().await;
-    let hands = within(viewer.hands()).await.expect("let in");
-    hands.send(key(4, true)).expect("sent");
+    ready(&viewer).await;
+    viewer.send(key(4, true)).expect("sent");
     idle().await;
     shared.cut();
     shared.viewer_notices();
@@ -58,17 +58,17 @@ async fn a_loss_only_the_viewer_notices_releases_what_is_held() {
     shared.mend();
     idle().await;
     assert_eq!(computer.done(), [key(4, true), key(4, false)]);
-    assert!(within(viewer.hands()).await.is_ok());
+    ready(&viewer).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_interruption_no_one_notices_loses_nothing() {
     let (viewer, computer, shared) = let_in().await;
-    let hands = within(viewer.hands()).await.expect("let in");
-    hands.send(key(4, true)).expect("sent");
+    ready(&viewer).await;
+    viewer.send(key(4, true)).expect("sent");
     idle().await;
     shared.cut();
-    let released = hands.send(key(4, false)).expect("sent");
+    let released = viewer.send(key(4, false)).expect("sent");
     tokio::time::sleep(Duration::from_secs(5)).await;
     shared.mend();
     within(released.arrived()).await.expect("arrived");
@@ -81,8 +81,8 @@ async fn a_loss_that_is_over_at_once_still_counts() {
     let (viewer, computer, shared) = let_in().await;
     let mut picture = viewer.picture("main");
     until(&mut picture, |latest| latest.current).await;
-    let hands = within(viewer.hands()).await.expect("let in");
-    hands.send(key(4, true)).expect("sent");
+    ready(&viewer).await;
+    viewer.send(key(4, true)).expect("sent");
     idle().await;
     shared.viewer_notices();
     shared.shown_notices();
@@ -91,7 +91,6 @@ async fn a_loss_that_is_over_at_once_still_counts() {
     until(&mut picture, |latest| latest.current).await;
     idle().await;
     assert_eq!(computer.done(), [key(4, true), key(4, false)]);
-    assert!(hands.send(key(5, true)).is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -99,8 +98,8 @@ async fn time_alone_changes_nothing() {
     let (viewer, computer, _shared) = let_in().await;
     let mut picture = viewer.picture("main");
     until(&mut picture, |latest| latest.current).await;
-    let hands = within(viewer.hands()).await.expect("let in");
-    hands.send(key(4, true)).expect("sent");
+    ready(&viewer).await;
+    viewer.send(key(4, true)).expect("sent");
     tokio::time::sleep(Duration::from_secs(600)).await;
     assert_eq!(computer.done(), [key(4, true)], "still held");
     assert!(picture.latest().current);
@@ -150,28 +149,13 @@ async fn a_display_is_read_once_for_each_picture_asked_for() {
     until(&mut picture, |latest| is(latest, &image(100, 70, 29))).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn asking_for_hands_ends_with_the_connection() {
-    let (viewer, computer) = (
-        portal_remote::Viewer::new(),
-        crate::support::Computer::new(),
-    );
-    let shared = session(&viewer, &computer).await;
-    let (hands, ()) = tokio::join!(viewer.hands(), async {
-        idle().await;
-        shared.cut();
-        shared.viewer_notices();
-    });
-    assert_eq!(hands.err(), Some(NotTaken::Lost));
-}
-
 /// With `end`, the session ends, and the computer starts another once it has restarted.
 async fn restarting(end: impl FnOnce(&crate::support::Shared)) {
     let (viewer, computer, shared) = let_in().await;
     let mut picture = viewer.picture("main");
     until(&mut picture, |latest| latest.current).await;
-    let hands = within(viewer.hands()).await.expect("let in");
-    hands.send(key(4, true)).expect("sent");
+    ready(&viewer).await;
+    viewer.send(key(4, true)).expect("sent");
     idle().await;
     end(&shared);
     idle().await;
@@ -179,7 +163,10 @@ async fn restarting(end: impl FnOnce(&crate::support::Shared)) {
     assert_eq!(*viewer.presence().borrow(), Presence::Apart);
     let latest = picture.latest();
     assert!(latest.image.is_some() && !latest.current && latest.ended.is_none());
-    assert!(matches!(hands.send(key(4, true)), Err(NotSent::Stopped(_))));
+    assert!(matches!(
+        viewer.send(key(4, true)),
+        Err(NotSent::Stopped(_))
+    ));
 
     computer.show("main", image(100, 70, 3));
     let next = session(&viewer, &computer).await;
@@ -187,7 +174,7 @@ async fn restarting(end: impl FnOnce(&crate::support::Shared)) {
     assert!(!picture.latest().current, "let in again first");
     next.sharing.allow();
     until(&mut picture, |latest| is(latest, &image(100, 70, 3))).await;
-    assert!(within(viewer.hands()).await.is_ok());
+    ready(&viewer).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -202,15 +189,14 @@ async fn a_picture_goes_on_after_the_computer_leaves_to_restart() {
 
 /// The viewer can be heard before this side's Portal has said that the connection is back.
 #[tokio::test(start_paused = true)]
-async fn hands_asked_for_as_the_connection_comes_back_are_had() {
+async fn input_goes_on_as_the_connection_comes_back() {
     let (viewer, computer, shared) = let_in().await;
     shared.shown_notices();
-    let (hands, ()) = tokio::join!(viewer.hands(), async {
-        idle().await;
-        shared.mend();
-    });
-    let hands = hands.expect("let in");
-    let pressed = hands.send(key(4, true)).expect("sent");
+    idle().await;
+    shared.mend();
+    ready(&viewer).await;
+    idle().await;
+    let pressed = viewer.send(key(4, true)).expect("sent");
     within(pressed.arrived()).await.expect("arrived");
     assert_eq!(computer.done(), [key(4, true)]);
 }

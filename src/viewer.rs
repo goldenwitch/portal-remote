@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! The viewer. `design/session.md` holds the rules this side keeps.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, Typed, stock};
 use contracts_behaviors::{ConversationId, Refusal, Session};
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::remote::{self, control, displays, input, layout, picture};
-use crate::{Connection, Display, Image, Input, Layout, Link};
+use crate::{Connection, Display, Held, Image, Input, Layout, Link, Point};
 
 /// What running the viewer's bindings gives [`Viewer::join`].
 pub type ViewerKinds<S> = remote::viewer::Kinds<S, (), (), ViewerInput, (), ()>;
@@ -35,7 +35,9 @@ const SHOWN: usize = 16;
 const NAME: usize = 256;
 const DISPLAYS: usize = 256;
 
+const LOST: &str = "the connection was lost";
 const LEFT: &str = "the viewer left";
+const NOT_YET: &str = "it has not let the viewer in yet";
 
 /// Whether the computer shown can be reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,8 +134,7 @@ pub struct Viewer<S: Session> {
     presence: Arc<watch::Sender<Presence>>,
     displays: Arc<watch::Sender<Displays>>,
     pictures: Pictures,
-    /// The last control the viewer had. It is locked while another is asked for.
-    grip: tokio::sync::Mutex<Weak<Grip>>,
+    control: Arc<watch::Sender<Control>>,
 }
 
 impl<S: Session> Default for Viewer<S> {
@@ -157,7 +158,7 @@ impl<S: Session> Viewer<S> {
             presence: Arc::new(watch::Sender::new(Presence::Apart)),
             displays: Arc::default(),
             pictures: Arc::default(),
-            grip: tokio::sync::Mutex::default(),
+            control: Arc::default(),
         }
     }
 
@@ -189,6 +190,12 @@ impl<S: Session> Viewer<S> {
             kinds,
         };
         self.sessions.send_replace(Some(joined.clone()));
+        self.control.send_replace(Control::Waiting(NOT_YET.into()));
+        tokio::spawn(control(
+            joined.clone(),
+            self.sessions.clone(),
+            self.control.clone(),
+        ));
         tokio::spawn(attend(joined, self.sessions.clone(), self.presence.clone()));
         self.look();
     }
@@ -197,6 +204,7 @@ impl<S: Session> Viewer<S> {
     /// date, until another session is joined.
     pub fn leave(&self) {
         self.sessions.send_replace(None);
+        self.control.send_replace(Control::Apart);
         self.presence.send_replace(Presence::Apart);
     }
 
@@ -264,29 +272,48 @@ impl<S: Session> Viewer<S> {
         }
     }
 
-    /// The hold on the computer's keyboard and pointer, once the computer allows it, which can take as long as a
-    /// person takes to say so. One has it at a time, until it is dropped or the computer stops taking inputs.
+    /// Sends `input`. While the computer is behind, moves that follow one another are one input, and so are turns of
+    /// the wheel in one place.
     ///
     /// # Errors
     ///
-    /// Why it does not, for a person to read where the computer said.
-    pub async fn hands(&self) -> Result<Hands, NotTaken> {
-        let mut last = self.grip.try_lock().map_err(|_| NotTaken::InUse)?;
-        let sessions = self.sessions.subscribe();
-        let joined = sessions.borrow().clone().ok_or(NotTaken::Apart)?;
-        let in_use = last.upgrade().is_some_and(|grip| {
-            let queue = locked(&grip.queue);
-            !queue.closed && grip.session == joined.number
-        });
-        if in_use {
-            return Err(NotTaken::InUse);
+    /// Why it was not sent.
+    pub fn send(&self, input: Input) -> Result<Arrival, NotSent> {
+        if input.at().is_some_and(|at| at.display.len() > NAME) {
+            return Err(NotSent::NoSuchDisplay);
         }
-        let hands = tokio::select! {
-            () = left(sessions.clone(), joined.number) => return Err(NotTaken::Apart),
-            taken = take(&joined, sessions) => taken?,
-        };
-        *last = Arc::downgrade(&hands.0);
-        Ok(hands)
+        if matches!(&input, Input::Text(text) if text.len() > TEXT) {
+            return Err(NotSent::TooLong);
+        }
+        match &*self.control.borrow() {
+            Control::Taken(grip) => grip.send(input),
+            Control::Apart => Err(NotSent::Stopped(NotTaken::Apart.to_string())),
+            Control::Waiting(why) | Control::Refused(why) => Err(NotSent::Stopped(why.clone())),
+        }
+    }
+
+    /// Lets go of each key and button that was sent as pressed and not as released. An application whose person is
+    /// reached over a connection of its own, such as a page's, does this when that connection goes.
+    pub fn release(&self) {
+        if let Control::Taken(grip) = &*self.control.borrow() {
+            grip.release();
+        }
+    }
+
+    /// Once the computer takes inputs, which can be as long as a person takes to let the viewer in, or a lost
+    /// connection to come back.
+    ///
+    /// # Errors
+    ///
+    /// Why it won't in this session.
+    pub async fn ready(&self) -> Result<(), NotTaken> {
+        let mut control = self.control.subscribe();
+        let waited = control.wait_for(|now| !matches!(now, Control::Waiting(_)));
+        match &*waited.await.map_err(|_| NotTaken::Apart)? {
+            Control::Taken(_) => Ok(()),
+            Control::Refused(why) => Err(NotTaken::Refused(why.clone())),
+            Control::Apart | Control::Waiting(_) => Err(NotTaken::Apart),
+        }
     }
 
     /// How a display's pixels are read, where the computer had to work that out.
@@ -363,10 +390,6 @@ fn ended(end: &End) -> Option<String> {
 pub enum NotTaken {
     /// There is no session with it, or it ended first.
     Apart,
-    /// The connection was lost before it answered. It can be asked again.
-    Lost,
-    /// The keyboard and pointer are in use already, by the [`Hands`] that this viewer gave last.
-    InUse,
     /// It refused, and said why.
     Refused(String),
 }
@@ -375,8 +398,6 @@ impl fmt::Display for NotTaken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Apart => f.write_str("there is no session with the computer"),
-            Self::Lost => f.write_str("the connection to the computer was lost"),
-            Self::InUse => f.write_str("the computer's keyboard and pointer are in use already"),
             Self::Refused(reason) => write!(f, "the computer refused: {reason}"),
         }
     }
@@ -656,10 +677,22 @@ async fn draw<S: Session>(
     }
 }
 
-/// The viewer's use of the computer, from one `Control` until it stops.
+/// The viewer's use of the computer's keyboard and pointer.
+#[derive(Default)]
+enum Control {
+    /// There is no session.
+    #[default]
+    Apart,
+    /// The computer takes no inputs yet, or for now, and why.
+    Waiting(String),
+    /// It takes none in this session, and why.
+    Refused(String),
+    Taken(Arc<Grip>),
+}
+
+/// The inputs of one control, from `Taking` until it stops.
+#[derive(Default)]
 pub struct Grip {
-    /// The number of the session it is over.
-    session: u64,
     queue: Mutex<Queue>,
     added: Notify,
 }
@@ -675,8 +708,9 @@ struct Queue {
     taken: u64,
     /// Who waits to be told of each input that the computer is not known to be done with, by its place.
     arrivals: BTreeMap<u64, Vec<Told>>,
-    /// Nothing more goes in.
-    closed: bool,
+    /// The keys and buttons sent as pressed and not as released, and where the pointer was last put.
+    held: BTreeSet<Held>,
+    at: Option<Point>,
     /// Why the computer takes no more, once it doesn't.
     stopped: Option<String>,
 }
@@ -742,10 +776,54 @@ impl Queue {
 }
 
 impl Grip {
+    fn send(&self, input: Input) -> Result<Arrival, NotSent> {
+        let mut queue = locked(&self.queue);
+        if let Some(why) = &queue.stopped {
+            return Err(NotSent::Stopped(why.clone()));
+        }
+        // What lets go of something is always sent.
+        let holds = input.holds();
+        let lets_go = holds.is_some_and(|(_, down)| !down);
+        if queue.count - queue.taken >= BEHIND && !lets_go && !queue.is_one_with(&input) {
+            return Err(NotSent::Behind);
+        }
+        match holds {
+            Some((held, true)) => _ = queue.held.insert(held),
+            Some((held, false)) => _ = queue.held.remove(&held),
+            None => {}
+        }
+        if let Some(at) = input.at() {
+            queue.at = Some(at.clone());
+        }
+        let place = if let Input::Tap { code } = input {
+            // What counts is whether it was pressed.
+            let press = queue.put(Input::Key { code, down: true });
+            queue.put(Input::Key { code, down: false });
+            press
+        } else {
+            queue.put(input)
+        };
+        let arrival = queue.arrival(place);
+        drop(queue);
+        self.added.notify_one();
+        Ok(arrival)
+    }
+
+    /// Lets go of what is held.
+    fn release(&self) {
+        let mut queue = locked(&self.queue);
+        for held in std::mem::take(&mut queue.held) {
+            if let Some(release) = held.release(queue.at.as_ref()) {
+                queue.put(release);
+            }
+        }
+        drop(queue);
+        self.added.notify_one();
+    }
+
     /// Takes nothing more, and drops what was not sent.
     fn stop(&self, why: &str) {
         let mut queue = locked(&self.queue);
-        queue.closed = true;
         queue.waiting.clear();
         queue.stopped.get_or_insert_with(|| why.to_owned());
         for told in std::mem::take(&mut queue.arrivals).into_values().flatten() {
@@ -771,67 +849,107 @@ impl Grip {
     }
 }
 
-/// Takes control over one session.
-async fn take<S: Session>(joined: &Joined<S>, sessions: Sessions<S>) -> Result<Hands, NotTaken> {
-    let losses = joined.connection.up().await.ok_or(NotTaken::Apart)?;
+/// Has the computer take inputs for as long as it will in one session, again each time the connection comes back.
+async fn control<S: Session>(
+    joined: Joined<S>,
+    sessions: Arc<watch::Sender<Option<Joined<S>>>>,
+    control: Arc<watch::Sender<Control>>,
+) {
+    // Told under the session's lock, so that one session's news is never told of the next.
+    let tell = |now: Control| {
+        let session = sessions.borrow();
+        match session.as_ref() {
+            Some(session) if session.number == joined.number => _ = control.send_replace(now),
+            Some(_) => {}
+            None => _ = control.send_replace(Control::Apart),
+        }
+    };
+    let taking = async {
+        while let Some(losses) = joined.connection.up().await {
+            let lost = joined.connection.broken_since(losses);
+            let taken = tokio::select! {
+                () = lost => Err(NotTaken::Apart),
+                taken = take(&joined) => taken,
+            };
+            let stopped = match taken {
+                Ok(mut taken) => {
+                    tell(Control::Taken(taken.grip.clone()));
+                    tokio::select! {
+                                           () = joined.connection.broken_since(losses) => {
+                    taken.grip.stop(LOST);
+                    LOST.to_owned()
+                    }
+                                           why = taken.follow() => why,
+                                       }
+                }
+                Err(NotTaken::Refused(why)) => return tell(Control::Refused(why)),
+                Err(NotTaken::Apart) if !joined.connection.unbroken_since(losses) => {
+                    LOST.to_owned()
+                }
+                Err(NotTaken::Apart) => return tell(Control::Apart),
+            };
+            tell(Control::Waiting(stopped));
+        }
+    };
     tokio::select! {
-        () = joined.connection.broken_since(losses) => Err(NotTaken::Lost),
-        taken = take_since(joined, sessions, losses) => taken,
+        () = left(sessions.subscribe(), joined.number) => {}
+        () = taking => left(sessions.subscribe(), joined.number).await,
     }
+    tell(Control::Apart);
 }
 
-/// Takes control over a connection that has been lost `losses` times. Dropped part-way, it leaves nothing open.
-async fn take_since<S: Session>(
-    joined: &Joined<S>,
-    sessions: Sessions<S>,
-    losses: u64,
-) -> Result<Hands, NotTaken> {
-    let (kinds, connection, session) = (&joined.kinds, joined.connection.clone(), joined.number);
+/// A control the computer has taken up. Dropping it ends it.
+struct Taken<S: Session> {
+    grip: Arc<Grip>,
+    answers: Open<S, control::Received>,
+    inputs: ConversationId,
+}
+
+/// Asks the computer to take inputs. Dropped part-way, it leaves nothing open.
+async fn take<S: Session>(joined: &Joined<S>) -> Result<Taken<S>, NotTaken> {
+    let kinds = &joined.kinds;
     // The shown side takes one at a time, and tells one's inputs from another's by its number.
     let number = next_number();
-    let opened = kinds
-        .control
-        .open_awaited_when_room(remote::Control { number }, ())
-        .await;
+    let asked = remote::Control { number };
+    let opened = kinds.control.open_awaited_when_room(asked, ()).await;
     let mut answers = Open::new(kinds, opened.map_err(|_| NotTaken::Apart)?);
     match answers.next().await {
         Ok(control::Received::Taking) => {}
         Ok(control::Received::Refused(no)) => return Err(NotTaken::Refused(no.reason)),
         _ => return Err(NotTaken::Apart),
     }
-    let grip = Arc::new(Grip {
-        session,
-        queue: Mutex::default(),
-        added: Notify::new(),
-    });
-    let inputs = kinds
-        .input
-        .open_when_room(remote::Begin { number }, grip.clone())
-        .await
-        .map_err(|_| NotTaken::Apart)?;
-    let hands = Hands(grip.clone());
-    let (kinds, held) = (kinds.clone(), grip);
-    tokio::spawn(async move {
-        let following = async {
-            loop {
-                match answers.next().await {
-                    Ok(control::Received::Took(took)) => held.took(took.through),
-                    Ok(control::Received::Skipped(it)) => held.skipped(it.place, &it.reason),
-                    Ok(control::Received::Stopped(stopped)) => return stopped.reason,
-                    _ => return "the session ended".to_owned(),
-                }
+    let grip = Arc::<Grip>::default();
+    let begin = remote::Begin { number };
+    let inputs = kinds.input.open_when_room(begin, grip.clone()).await;
+    Ok(Taken {
+        grip,
+        answers,
+        inputs: inputs.map_err(|_| NotTaken::Apart)?,
+    })
+}
+
+impl<S: Session> Taken<S> {
+    /// Tells what becomes of each input, until the computer takes no more, and why it doesn't.
+    async fn follow(&mut self) -> String {
+        let why = loop {
+            match self.answers.next().await {
+                Ok(control::Received::Took(took)) => self.grip.took(took.through),
+                Ok(control::Received::Skipped(it)) => self.grip.skipped(it.place, &it.reason),
+                Ok(control::Received::Stopped(stopped)) => break stopped.reason,
+                _ => break "the session ended".to_owned(),
             }
         };
-        let why = tokio::select! {
-            () = left(sessions, session) => LEFT.to_owned(),
-            () = connection.broken_since(losses) => "the connection was lost".to_owned(),
-            why = following => why,
-        };
-        held.stop(&why);
+        self.grip.stop(&why);
+        why
+    }
+}
+
+impl<S: Session> Drop for Taken<S> {
+    fn drop(&mut self) {
         // What is still on its way would be ignored.
-        cancel(&kinds, inputs);
-    });
-    Ok(hands)
+        self.grip.stop(LEFT);
+        cancel(&self.answers.kinds, self.inputs);
+    }
 }
 
 /// Sends what is in a grip's queue.
@@ -846,7 +964,7 @@ impl Source<input::Sending> for Sender {
                     if let Some(input) = queue.waiting.pop_front() {
                         return Ok(said(input));
                     }
-                    if queue.closed {
+                    if queue.stopped.is_some() {
                         return Ok(input::Sending::Done);
                     }
                 }
@@ -886,12 +1004,6 @@ fn said(input: Input) -> input::Sending {
     }
 }
 
-/// The hold on the computer's keyboard and pointer, which one has at a time.
-///
-/// Dropping it releases what is held down. An application whose person is reached over a connection of its own, such
-/// as a page's, drops it when that connection goes.
-pub struct Hands(Arc<Grip>);
-
 /// Why an input was not sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotSent {
@@ -901,7 +1013,7 @@ pub enum NotSent {
     Behind,
     /// It is text of more than 65,536 bytes.
     TooLong,
-    /// The computer stopped taking inputs or the connection was lost, and why. [`Viewer::hands`] asks again.
+    /// The computer isn't taking inputs, and why. [`Viewer::ready`] waits until it does.
     Stopped(String),
 }
 
@@ -911,58 +1023,12 @@ impl fmt::Display for NotSent {
             Self::NoSuchDisplay => f.write_str("the computer has no such display"),
             Self::Behind => f.write_str("the computer is still doing what was sent before"),
             Self::TooLong => write!(f, "text of more than {TEXT} bytes can't be sent at once"),
-            Self::Stopped(why) => write!(f, "the computer stopped taking input: {why}"),
+            Self::Stopped(why) => write!(f, "the computer isn't taking input: {why}"),
         }
     }
 }
 
 impl std::error::Error for NotSent {}
-
-impl Hands {
-    /// Sends `input`. While the computer is behind, moves that follow one another are one input, and so are turns of
-    /// the wheel in one place.
-    ///
-    /// # Errors
-    ///
-    /// Why it was not sent.
-    pub fn send(&self, input: Input) -> Result<Arrival, NotSent> {
-        if input.at().is_some_and(|at| at.display.len() > NAME) {
-            return Err(NotSent::NoSuchDisplay);
-        }
-        if matches!(&input, Input::Text(text) if text.len() > TEXT) {
-            return Err(NotSent::TooLong);
-        }
-        let mut queue = locked(&self.0.queue);
-        if queue.closed {
-            return Err(NotSent::Stopped(queue.stopped.clone().unwrap_or_default()));
-        }
-        // What lets go of something is always sent.
-        let lets_go = input.holds().is_some_and(|(_, down)| !down);
-        if queue.count - queue.taken >= BEHIND && !lets_go && !queue.is_one_with(&input) {
-            return Err(NotSent::Behind);
-        }
-        let place = if let Input::Tap { code } = input {
-            // What counts is whether it was pressed.
-            let press = queue.put(Input::Key { code, down: true });
-            queue.put(Input::Key { code, down: false });
-            press
-        } else {
-            queue.put(input)
-        };
-        let arrival = queue.arrival(place);
-        drop(queue);
-        self.0.added.notify_one();
-        Ok(arrival)
-    }
-}
-
-impl Drop for Hands {
-    fn drop(&mut self) {
-        // What is waiting still goes, and then the computer releases what is held.
-        locked(&self.0.queue).closed = true;
-        self.0.added.notify_one();
-    }
-}
 
 /// An input on its way.
 pub struct Arrival(oneshot::Receiver<Result<(), Unarrived>>);

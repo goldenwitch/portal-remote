@@ -8,7 +8,7 @@ use contracts_behaviors::testing::{idle, within};
 use portal_remote::{Button, Input, NotSent, Point};
 use tokio::time::Instant;
 
-use crate::support::{LATENCY, key, let_in};
+use crate::support::{LATENCY, key, let_in, ready};
 
 fn at(x: u64) -> Point {
     Point {
@@ -32,8 +32,8 @@ fn ms(ms: u64) -> Duration {
 async fn first_press_cut_short_is_let_go() {
     let (viewer, computer, shared) = let_in().await;
     *computer.clicking.lock().unwrap() = ms(60_000);
-    let hands = within(viewer.hands()).await.unwrap();
-    hands.send(left(1, true)).unwrap();
+    ready(&viewer).await;
+    viewer.send(left(1, true)).unwrap();
     idle().await;
     shared.sharing.stop("enough");
     within(shared.sharing.released()).await;
@@ -44,10 +44,10 @@ async fn first_press_cut_short_is_let_go() {
 async fn press_cut_short_is_let_go_where_it_was() {
     let (viewer, computer, shared) = let_in().await;
     *computer.clicking.lock().unwrap() = ms(60_000);
-    let hands = within(viewer.hands()).await.unwrap();
-    hands.send(Input::Move(at(90))).unwrap();
+    ready(&viewer).await;
+    viewer.send(Input::Move(at(90))).unwrap();
     idle().await;
-    hands.send(left(1, true)).unwrap();
+    viewer.send(left(1, true)).unwrap();
     idle().await;
     computer.done();
     shared.shown_notices();
@@ -58,12 +58,12 @@ async fn press_cut_short_is_let_go_where_it_was() {
 #[tokio::test(start_paused = true)]
 async fn a_release_not_done_can_be_done_again() {
     let (viewer, computer, _shared) = let_in().await;
-    let hands = within(viewer.hands()).await.unwrap();
-    hands.send(key(4, true)).unwrap();
+    ready(&viewer).await;
+    viewer.send(key(4, true)).unwrap();
     computer.sticky.store(true, Ordering::SeqCst);
-    let first = within(hands.send(key(4, false)).unwrap().arrived()).await;
+    let first = within(viewer.send(key(4, false)).unwrap().arrived()).await;
     assert!(first.is_err());
-    let again = within(hands.send(key(4, false)).unwrap().arrived()).await;
+    let again = within(viewer.send(key(4, false)).unwrap().arrived()).await;
     let done = computer.done();
     assert!(
         again.is_err() || done.last() == Some(&key(4, false)),
@@ -80,12 +80,12 @@ async fn slow(
 ) -> (Option<Duration>, Duration) {
     LATENCY.set(ms(latency));
     let (viewer, _computer, _shared) = let_in().await;
-    let hands = viewer.hands().await.unwrap();
+    ready(&viewer).await;
     let start = Instant::now();
     let worst = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
     for tick in 0..60_000 / every {
         for input in what(tick) {
-            match hands.send(input) {
+            match viewer.send(input) {
                 Ok(arrival) => {
                     let (worst, sent) = (worst.clone(), Instant::now());
                     tokio::spawn(async move {
@@ -153,7 +153,7 @@ async fn fuzz() {
         };
         LATENCY.set(ms(pick(3) * 40));
         let (viewer, computer, shared) = let_in().await;
-        let mut hands = viewer.hands().await.unwrap();
+        ready(&viewer).await;
         let mut told = Vec::new();
         for id in 0..150u64 {
             let off = if pick(4) == 0 { 5000 } else { 0 };
@@ -171,12 +171,11 @@ async fn fuzz() {
                 7 => key(4 + pick(2), pick(2) == 0),
                 _ => Input::Tap { code: 4 },
             };
-            if let Ok(arrival) = hands.send(input.clone()) {
+            if let Ok(arrival) = viewer.send(input.clone()) {
                 told.push((input, arrival));
             }
             if pick(40) == 0 {
-                drop(hands);
-                hands = viewer.hands().await.unwrap();
+                viewer.release();
             }
             if pick(3) == 0 {
                 tokio::time::sleep(ms(pick(60))).await;
@@ -188,7 +187,7 @@ async fn fuzz() {
             shared.shown_notices();
             shared.mend();
         }
-        drop(hands);
+        viewer.release();
         tokio::time::sleep(ms(20_000)).await;
         let done = computer.done();
         for (input, arrival) in told {

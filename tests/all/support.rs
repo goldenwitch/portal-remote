@@ -455,3 +455,9 @@ pub async fn until(picture: &mut Picture, wanted: impl Fn(&Latest) -> bool) -> L
 pub fn is(latest: &Latest, image: &Image) -> bool {
     latest.current && latest.image.as_deref() == Some(image)
 }
+
+/// The viewer, once the computer takes its inputs.
+pub async fn ready<S: contracts_behaviors::Session>(viewer: &Viewer<S>) -> &Viewer<S> {
+    within(viewer.ready()).await.expect("let in");
+    viewer
+}
