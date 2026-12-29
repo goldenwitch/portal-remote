@@ -71,8 +71,8 @@ the last picture.
 - After `Stopped`, the viewer MUST cancel the `input`, and tell its application that the inputs that weren't in a `Took` may not have been
   done. It then opens a new `control`, unless it has been `Refused` one in the session.
 
-A press that is `Skipped` holds nothing down that wasn't, and what is released by an input that is `Skipped` is still held. The shown side
-MUST let go of a button wherever the input says it is, even where that is on no display.
+A press that is `Skipped` holds nothing down that wasn't. The shown side MUST NOT skip an input that lets go of what was pressed, and MUST
+let go of a button wherever the input says it is, even where that is on no display.
 
 A key held down can repeat on the shown computer, and go on doing so until a loss is noticed. So an application SHOULD send a key that
 repeats as pressed and released each time it does, and hold down only keys such as Shift and Control. A mouse button held as the connection

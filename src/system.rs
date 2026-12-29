@@ -63,7 +63,8 @@ pub trait System: Send + Sync + 'static {
     /// # Errors
     ///
     /// Why it was not done. That is for this input alone where the computer has no way to do it, such as a
-    /// key it does not have, a character its keyboard can't type, or a place that is not on a display.
+    /// key it does not have, a character its keyboard can't type, or a place that is not on a display. It is never
+    /// for letting go of what was pressed: where that fails, nothing can be done here any more.
     fn act(&self, input: Input) -> impl Future<Output = Result<(), NotDone>> + Send;
 
     /// How a display is read, or none where the computer did not have to work that out.

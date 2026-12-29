@@ -191,6 +191,8 @@ impl<S: Session> Viewer<S> {
         };
         self.sessions.send_replace(Some(joined.clone()));
         self.control.send_replace(Control::Waiting(NOT_YET.into()));
+        self.displays
+            .send_if_modified(|displays| displays.refused.take().is_some());
         tokio::spawn(control(
             joined.clone(),
             self.sessions.clone(),
@@ -781,9 +783,9 @@ impl Grip {
         if let Some(why) = &queue.stopped {
             return Err(NotSent::Stopped(why.clone()));
         }
-        // What lets go of something is always sent.
+        // What lets go of something that is held is always sent.
         let holds = input.holds();
-        let lets_go = holds.is_some_and(|(_, down)| !down);
+        let lets_go = holds.is_some_and(|(held, down)| !down && queue.held.contains(&held));
         if queue.count - queue.taken >= BEHIND && !lets_go && !queue.is_one_with(&input) {
             return Err(NotSent::Behind);
         }

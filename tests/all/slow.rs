@@ -2,7 +2,6 @@
 //! What happens where the connection or the computer is slow, or an input is cut short.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use contracts_behaviors::testing::{idle, within};
@@ -54,19 +53,6 @@ async fn press_cut_short_is_let_go_where_it_was() {
     shared.shown_notices();
     idle().await;
     assert_eq!(computer.done().last(), Some(&left(1, false)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_release_not_done_can_be_done_again() {
-    let (viewer, computer, _shared) = let_in().await;
-    ready(&viewer).await;
-    viewer.send(key(4, true)).unwrap();
-    computer.sticky.store(true, Ordering::SeqCst);
-    let first = within(viewer.send(key(4, false)).unwrap().arrived()).await;
-    assert!(first.is_err());
-    let again = viewer.send(key(4, false)).unwrap();
-    within(again.arrived()).await.unwrap();
-    assert_eq!(computer.done(), [key(4, true), key(4, false)]);
 }
 
 /// Does `what` every 8 milliseconds for a minute, with `latency` each way. None is refused, and each has arrived a few

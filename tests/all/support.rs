@@ -38,8 +38,6 @@ pub struct Computer {
     pub fragile: AtomicBool,
     /// How long a button's press goes on after the button is down.
     pub clicking: Mutex<Duration>,
-    /// Whether letting go of key 4 is not done, once.
-    pub sticky: AtomicBool,
 }
 
 thread_local! {
@@ -60,7 +58,6 @@ impl Computer {
             typing: Mutex::default(),
             fragile: AtomicBool::new(false),
             clicking: Mutex::default(),
-            sticky: AtomicBool::new(false),
         };
         computer.show("main", image(100, 70, 1));
         Arc::new(computer)
@@ -153,9 +150,6 @@ impl System for Computer {
             }
             let typing = *self.typing.lock().unwrap();
             tokio::time::sleep(typing).await;
-        }
-        if input == key(4, false) && self.sticky.swap(false, Ordering::SeqCst) {
-            return Err(NotDone::This("stuck".to_owned()));
         }
         let click = matches!(input, Input::Button { down: true, .. });
         self.done.lock().unwrap().push(input);

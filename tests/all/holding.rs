@@ -136,6 +136,8 @@ async fn a_computer_that_is_far_behind_is_sent_no_more() {
     // A tap is two inputs.
     assert_eq!(sent.count(), 256 / 2);
     assert_eq!(viewer.send(key(4, true)).err(), Some(NotSent::Behind));
+    // Nor is there room to let go of what isn't held.
+    assert_eq!(viewer.send(key(4, false)).err(), Some(NotSent::Behind));
     let released = viewer.send(key(0xe1, false)).expect("never refused");
     shared.mend();
     within(released.arrived()).await.expect("arrived");

@@ -200,3 +200,17 @@ async fn input_goes_on_as_the_connection_comes_back() {
     within(pressed.arrived()).await.expect("arrived");
     assert_eq!(computer.done(), [key(4, true)]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn why_one_session_was_stopped_is_not_told_of_the_next() {
+    let (viewer, computer, shared) = let_in().await;
+    shared.sharing.stop("enough");
+    idle().await;
+    let refused = || viewer.displays().borrow().refused.clone();
+    assert_eq!(refused().as_deref(), Some("enough"));
+    viewer.leave();
+    // No one has let it in to this one yet.
+    let _next = session(&viewer, &computer).await;
+    idle().await;
+    assert_eq!(refused(), None);
+}
