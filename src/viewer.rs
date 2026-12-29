@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, Typed, stock};
 use contracts_behaviors::{ConversationId, Refusal, Session};
 use tokio::sync::{Notify, oneshot, watch};
 
+use crate::plain;
 use crate::remote::{self, control, displays, input, picture};
 use crate::{Connection, Display, Held, Image, Input, Link, Point};
 
@@ -34,6 +36,10 @@ const SHOWN: usize = 16;
 /// The longest name of a display, in bytes, and the most displays a computer has.
 const NAME: usize = 256;
 const DISPLAYS: usize = 256;
+
+/// How long after the computer gave up on inputs it is asked to take them again, at first and at most.
+const AGAIN: Duration = Duration::from_millis(10);
+const LONGEST: Duration = Duration::from_secs(1);
 
 /// Why the viewer cancels a conversation.
 const LEFT: &str = "the viewer left";
@@ -467,14 +473,14 @@ async fn follow<S: Session>(joined: &Joined<S>, displays: &watch::Sender<Display
         }
         match told {
             displays::Received::Display(it) => list.push(Display {
-                name: it.name,
-                label: it.label,
+                name: plain(&it.name),
+                label: plain(&it.label),
                 size: Ok((it.width, it.height)),
             }),
             displays::Received::Hidden(it) => list.push(Display {
-                name: it.name,
-                label: it.label,
-                size: Err(it.reason),
+                name: plain(&it.name),
+                label: plain(&it.label),
+                size: Err(plain(&it.reason)),
             }),
             displays::Received::Listed => {
                 displays.send_replace(Displays {
@@ -482,7 +488,7 @@ async fn follow<S: Session>(joined: &Joined<S>, displays: &watch::Sender<Display
                     ended: None,
                 });
             }
-            displays::Received::Stopped(it) => return end(Some(Ended::Stopped(it.reason))),
+            displays::Received::Stopped(it) => return end(Some(Ended::Stopped(plain(&it.reason)))),
             displays::Received::Leaving => return joined.leaving.notify_one(),
         }
     }
@@ -621,50 +627,57 @@ async fn draw<S: Session>(
         Err(refusal) => return refused(&refusal),
     };
     let wrong = || Some(misunderstood("it sent what is no picture"));
-    // What arrives of a picture is drawn once it is whole: over the last, or over a new one of its size.
-    let mut sized: Option<Image> = None;
-    let mut tiles = Vec::new();
+    // What arrives is drawn on a picture that no one is given until it is whole: on a new one after its size, with
+    // every tile to come, and else on a copy of the last.
+    let mut drawing: Option<Image> = None;
+    let mut is_new = false;
+    let mut tiles = BTreeSet::new();
     loop {
         let sent = match answers.next().await {
             Ok(sent) => sent,
             Err(end) => return ended(&end),
         };
         match sent {
-            picture::Received::Sized(size) => match Image::blank(size.width, size.height) {
-                Some(blank) => {
-                    sized = Some(blank);
-                    tiles.clear();
+            picture::Received::Sized(size) => {
+                drawing = Image::blank(size.width, size.height);
+                if drawing.is_none() {
+                    return wrong();
                 }
-                None => return wrong(),
-            },
-            picture::Received::Tile(remote::Tile { x, y, data }) => {
-                let seen = shared.borrow();
-                let onto = sized.as_ref().or(seen.image.as_deref());
-                let pixels = onto
-                    .filter(|onto| tiles.len() < onto.tiles())
-                    .and_then(|onto| onto.inflate(x, y, &data));
-                drop(seen);
-                match pixels {
-                    Some(pixels) => tiles.push((x, y, pixels)),
-                    None => return wrong(),
-                }
+                is_new = true;
+                tiles.clear();
             }
-            picture::Received::Drawn => shared.send_modify(|seen| {
-                if let Some(blank) = sized.take() {
-                    seen.image = Some(Arc::new(blank));
+            picture::Received::Tile(remote::Tile { x, y, data }) => {
+                if drawing.is_none() {
+                    drawing = shared.borrow().image.as_deref().cloned();
                 }
-                if let Some(image) = &mut seen.image {
-                    // It is copied only where someone still holds the last one.
-                    let image = Arc::make_mut(image);
-                    for (x, y, pixels) in tiles.drain(..) {
-                        image.draw(x, y, &pixels);
+                let Some(onto) = &mut drawing else {
+                    return wrong();
+                };
+                let Some(pixels) = onto.inflate(x, y, &data) else {
+                    return wrong();
+                };
+                if !tiles.insert((x, y)) {
+                    return wrong();
+                }
+                onto.draw(x, y, &pixels);
+            }
+            picture::Received::Drawn => {
+                let drawn = drawing.take();
+                if is_new && drawn.as_ref().map(Image::tiles) != Some(tiles.len()) {
+                    return wrong();
+                }
+                is_new = false;
+                tiles.clear();
+                shared.send_modify(|seen| {
+                    if let Some(drawn) = drawn {
+                        seen.image = Some(Arc::new(drawn));
                     }
-                }
-                seen.live = Some((joined.connection.clone(), losses));
-            }),
-            picture::Received::Stopped(it) => return Some(Ended::Stopped(it.reason)),
+                    seen.live = Some((joined.connection.clone(), losses));
+                });
+            }
+            picture::Received::Stopped(it) => return Some(Ended::Stopped(plain(&it.reason))),
             picture::Received::Gone => return Some(Ended::Gone),
-            picture::Received::Unreadable(it) => return Some(Ended::Unreadable(it.reason)),
+            picture::Received::Unreadable(it) => return Some(Ended::Unreadable(plain(&it.reason))),
             picture::Received::Leaving => {
                 joined.leaving.notify_one();
                 return None;
@@ -711,9 +724,13 @@ struct Queue {
 }
 
 impl Queue {
+    /// Whether an input has been sent in `place`.
+    fn has_sent(&self, place: u64) -> bool {
+        place <= self.count - self.waiting.len() as u64
+    }
+
     /// Tells those who wait for the inputs before `place` that each was done.
     fn done_before(&mut self, place: u64) {
-        let place = place.min(self.count + 1);
         self.taken = self.taken.max(place.saturating_sub(1));
         let left = self.arrivals.split_off(&place);
         for told in std::mem::replace(&mut self.arrivals, left)
@@ -828,19 +845,29 @@ impl Grip {
         self.added.notify_one();
     }
 
-    /// Notes that the computer is done with the inputs up to `place`, that one included.
-    fn took(&self, place: u64) {
-        locked(&self.queue).done_before(place.saturating_add(1));
+    /// Notes that the computer is done with the inputs up to `place`, that one included, if they were sent.
+    fn took(&self, place: u64) -> bool {
+        let mut queue = locked(&self.queue);
+        let has_sent = queue.has_sent(place);
+        if has_sent {
+            queue.done_before(place + 1);
+        }
+        has_sent
     }
 
-    /// Notes that the computer did not do the input at `place`. It did those before it, as it would have said.
-    fn skipped(&self, place: u64, why: &str) {
+    /// Notes that the computer did not do the input at `place`, if it was sent. It did those before it, as it would
+    /// have said.
+    fn skipped(&self, place: u64, why: &str) -> bool {
         let mut queue = locked(&self.queue);
-        queue.done_before(place);
-        for told in queue.arrivals.remove(&place).into_iter().flatten() {
-            let _ = told.send(Err(Unarrived::NotDone(why.to_owned())));
+        let has_sent = queue.has_sent(place);
+        if has_sent {
+            queue.done_before(place);
+            for told in queue.arrivals.remove(&place).into_iter().flatten() {
+                let _ = told.send(Err(Unarrived::NotDone(why.to_owned())));
+            }
+            queue.done_before(place + 1);
         }
-        queue.done_before(place.saturating_add(1));
+        has_sent
     }
 }
 
@@ -860,6 +887,7 @@ async fn control<S: Session>(
         }
     };
     let taking = async {
+        let mut pause = AGAIN;
         while let Some(losses) = joined.connection.up().await {
             let lost = joined.connection.broken_since(losses);
             let taken = tokio::select! {
@@ -876,6 +904,9 @@ async fn control<S: Session>(
                     // Said before anyone is told of their inputs, so that who asks again then waits for the next.
                     tell(Control::Not(why.clone()));
                     taken.grip.stop(&why);
+                    if locked(&taken.grip.queue).count > 0 {
+                        pause = AGAIN;
+                    }
                     why
                 }
                 Err(why) => {
@@ -885,6 +916,11 @@ async fn control<S: Session>(
             };
             if matches!(why, NotTaken::Stopped(_) | NotTaken::Apart) {
                 return;
+            }
+            // One that gives up though nothing was sent would be asked again and again.
+            if matches!(why, NotTaken::Broken(_)) {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(LONGEST);
             }
         }
     };
@@ -912,8 +948,8 @@ async fn take<S: Session>(joined: &Joined<S>) -> Result<Taken<S>, NotTaken> {
     let mut answers = Open::new(kinds, opened.map_err(|_| NotTaken::Apart)?);
     match answers.next().await {
         Ok(control::Received::Taking) => {}
-        Ok(control::Received::Stopped(it)) => return Err(NotTaken::Stopped(it.reason)),
-        Ok(control::Received::Broken(it)) => return Err(NotTaken::Broken(it.reason)),
+        Ok(control::Received::Stopped(it)) => return Err(NotTaken::Stopped(plain(&it.reason))),
+        Ok(control::Received::Broken(it)) => return Err(NotTaken::Broken(plain(&it.reason))),
         _ => return Err(NotTaken::Apart),
     }
     let grip = Arc::<Grip>::default();
@@ -930,12 +966,17 @@ impl<S: Session> Taken<S> {
     /// Tells what becomes of each input, until the computer takes no more, and why it doesn't.
     async fn follow(&mut self) -> NotTaken {
         loop {
-            match self.answers.next().await {
+            let was_sent = match self.answers.next().await {
                 Ok(control::Received::Took(took)) => self.grip.took(took.through),
-                Ok(control::Received::Skipped(it)) => self.grip.skipped(it.place, &it.reason),
-                Ok(control::Received::Stopped(it)) => return NotTaken::Stopped(it.reason),
-                Ok(control::Received::Broken(it)) => return NotTaken::Broken(it.reason),
+                Ok(control::Received::Skipped(it)) => {
+                    self.grip.skipped(it.place, &plain(&it.reason))
+                }
+                Ok(control::Received::Stopped(it)) => return NotTaken::Stopped(plain(&it.reason)),
+                Ok(control::Received::Broken(it)) => return NotTaken::Broken(plain(&it.reason)),
                 _ => return NotTaken::Apart,
+            };
+            if !was_sent {
+                return NotTaken::Broken("it told of inputs that it was not sent".to_owned());
             }
         }
     }

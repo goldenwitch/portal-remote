@@ -2,7 +2,7 @@
 //! What a graphics driver is showing, by the kernel's mode setting: each connector's display, and the memory
 //! it shows, whichever program drew it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -349,11 +349,14 @@ impl Card {
             }
             Err(error) => return Err(NotRead::unreadable(alone, error)),
         };
-        let memory = shown.buffers()[0].map(|buffer| {
-            let memory = self.buffer_to_prime_fd(buffer, 0);
+        // No program that this one starts is given it.
+        let own = libc::O_CLOEXEC.cast_unsigned();
+        let memory = shown.buffers()[0].map(|buffer| self.buffer_to_prime_fd(buffer, own));
+        // Each part of the picture can be in a buffer of its own. One that holds several is closed once.
+        let buffers: HashSet<_> = shown.buffers().into_iter().flatten().collect();
+        for buffer in buffers {
             let _ = self.close_buffer(buffer);
-            memory
-        });
+        }
         let copied = memory
             .ok_or_else(|| "the program isn't root's".to_owned())
             .and_then(|memory| memory.map_err(|error| error.to_string()))

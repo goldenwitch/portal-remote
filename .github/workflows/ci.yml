@@ -83,10 +83,11 @@ jobs:
           kernel=$(apt-cache depends linux-image-generic | sed -n 's/.*Depends: linux-image-\([0-9].*\)/\1/p')
           mkdir kernel && cd kernel
           apt-get download "linux-image-$kernel" "linux-modules-$kernel" "linux-modules-extra-$kernel"
-          for package in *.deb; do sudo dpkg -x "$package" /; done
+          for package in *.deb; do dpkg -x "$package" .; done
+          sudo cp -r "lib/modules/$kernel" /lib/modules/
           sudo depmod "$kernel"
-          # The kernel is root's to read, and so is running machines at the computer's own speed.
-          sudo chmod +r "/boot/vmlinuz-$kernel"
+          sudo install -m 644 "boot/vmlinuz-$kernel" /boot/
+          # Running machines at the computer's own speed is root's.
           sudo chmod 666 /dev/kvm
 
       # What each machine's monitor shows is what the viewer sees, and what is typed and clicked arrives.

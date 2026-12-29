@@ -7,6 +7,8 @@
 
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{Button, NotDone};
@@ -34,6 +36,8 @@ pub struct Mouse {
     drag: Option<Drag>,
     /// The last press of it: when, where, and how many there have been there one after another.
     last: Option<(Instant, Cell, u16)>,
+    /// Whether something is still being pasted, though it was given up on.
+    pasting: Arc<AtomicBool>,
 }
 
 struct Drag {
@@ -82,7 +86,7 @@ impl Mouse {
             return console.tell(at, Some(button)).map_err(this);
         }
         if button != Button::Left {
-            return console.paste().await;
+            return console.paste(&self.pasting).await;
         }
         let now = Instant::now();
         let times = match self.last {
@@ -235,10 +239,14 @@ impl Console {
     }
 
     /// Pastes what is selected.
-    async fn paste(&self) -> Result<(), NotDone> {
+    async fn paste(&self, goes_on: &Arc<AtomicBool>) -> Result<(), NotDone> {
+        if goes_on.swap(true, Ordering::SeqCst) {
+            let why = "the program on the console isn't reading what was pasted before";
+            return Err(NotDone::This(why.to_owned()));
+        }
         // The kernel waits for a program that doesn't read, for as long as it doesn't, and keeps the keyboard from it
         // meanwhile. So another process asks, which can be ended.
-        let mut pasting = Pasting::start(&self.0)
+        let mut pasting = Pasting::start(&self.0, goes_on.clone())
             .map_err(|error| NotDone::This(format!("nothing could be pasted: {error}")))?;
         let done = tokio::time::timeout(PATIENCE, async {
             while pasting.goes_on() {
@@ -265,49 +273,70 @@ impl Console {
     }
 }
 
-/// A process that pastes, which is ended when this is dropped. None once it has ended by itself.
-struct Pasting(Option<libc::pid_t>);
+/// A process that pastes, which is ended when this is dropped.
+struct Pasting {
+    /// None once it has ended.
+    process: Option<libc::pid_t>,
+    goes_on: Arc<AtomicBool>,
+}
 
 impl Pasting {
-    fn start(console: &File) -> std::io::Result<Self> {
+    fn start(console: &File, goes_on: Arc<AtomicBool>) -> std::io::Result<Self> {
         let (console, asked) = (console.as_raw_fd(), [PASTE]);
-        // SAFETY: the new process does nothing but two calls into the kernel, which is all that one made from a program
-        // of several threads may do. What the first reads is in its own copy of the memory.
+        // SAFETY: the new process does nothing but three calls into the kernel, which is all that one made from a
+        // program of several threads may do. What the second reads is in its own copy of the memory. By the first it
+        // ends with this program.
         #[allow(unsafe_code)]
         let process = unsafe {
             let process = libc::fork();
             if process == 0 {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 libc::ioctl(console, ASK, asked.as_ptr());
                 libc::_exit(0);
             }
             process
         };
+        let mut pasting = Self {
+            process: Some(process),
+            goes_on,
+        };
         if process < 0 {
-            return Err(std::io::Error::last_os_error());
+            let why = std::io::Error::last_os_error();
+            pasting.process = None;
+            return Err(why);
         }
-        Ok(Self(Some(process)))
+        Ok(pasting)
     }
 
     fn goes_on(&mut self) -> bool {
-        let ended = self.0.is_some_and(|process| wait(process, libc::WNOHANG));
+        let ended = self
+            .process
+            .is_some_and(|process| wait(process, libc::WNOHANG));
         if ended {
-            self.0 = None;
+            self.process = None;
         }
-        self.0.is_some()
+        self.process.is_some()
     }
 }
 
 impl Drop for Pasting {
     fn drop(&mut self) {
-        if let Some(process) = self.0 {
-            // SAFETY: it is this program's own process, whose number is no other's until it is waited for.
-            #[allow(unsafe_code)]
-            unsafe {
-                libc::kill(process, libc::SIGKILL)
-            };
-            // The kernel stops waiting for the program as soon as it is told to.
+        let goes_on = self.goes_on.clone();
+        let Some(process) = self.process else {
+            goes_on.store(false, Ordering::SeqCst);
+            return;
+        };
+        // SAFETY: it is this program's own process, whose number is no other's until it is waited for.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(process, libc::SIGKILL)
+        };
+        // The kernel doesn't end one that waits behind what another program pastes, for as long as it does. So a
+        // thread of its own waits for it.
+        std::thread::spawn(move || {
             wait(process, 0);
-        }
+            goes_on.store(false, Ordering::SeqCst);
+        });
     }
 }
 

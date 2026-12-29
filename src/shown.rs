@@ -251,22 +251,26 @@ pub struct Showing<C>(Arc<tokio::sync::Mutex<Option<Reader<C>>>>);
 
 fn draws<Y: System>(system: &Arc<Y>, standing: &Standings) -> picture::Shown<Showing<Y::Capture>> {
     let (system, opening, drawing) = (system.clone(), standing.clone(), standing.clone());
+    let open = Arc::new(watch::Sender::new(BTreeSet::new()));
     picture::Shown::new(picture::ShownSources {
         context: |_| Showing(Arc::default()),
         opening: move |showing: Arc<Showing<Y::Capture>>, show: remote::Show| {
             let (system, standing) = (system.clone(), opening.clone());
+            let open = open.clone();
             stock::once(async move {
                 let opened = while_let_in(&standing, async {
+                    let one = One::of(&open, &show.display).await;
                     let mut capture = system.open(&show.display).await?;
                     let first = capture.next().await?;
-                    Ok((capture, first))
+                    Ok((one, capture, first))
                 });
                 match opened.await {
-                    Ok((capture, first)) => {
+                    Ok((one, capture, first)) => {
                         let (width, height) = (first.width(), first.height());
                         let (open, closed) = watch::channel(());
                         *showing.0.lock().await = Some(Reader {
                             _open: open,
+                            _one: one,
                             capture,
                             read: Some(Arc::new(first)),
                             sent: None,
@@ -292,6 +296,34 @@ fn draws<Y: System>(system: &Arc<Y>, standing: &Standings) -> picture::Shown<Sho
     })
 }
 
+/// A display being read. There is one of each at a time, since each keeps a picture: another waits until it is dropped,
+/// as where the viewer asks again before it is known to have let go.
+struct One {
+    open: Arc<watch::Sender<BTreeSet<String>>>,
+    display: String,
+}
+
+impl One {
+    async fn of(open: &Arc<watch::Sender<BTreeSet<String>>>, display: &str) -> Self {
+        let mut others = open.subscribe();
+        loop {
+            if open.send_if_modified(|open| open.insert(display.to_owned())) {
+                return Self {
+                    open: open.clone(),
+                    display: display.to_owned(),
+                };
+            }
+            let _ = others.wait_for(|open| !open.contains(display)).await;
+        }
+    }
+}
+
+impl Drop for One {
+    fn drop(&mut self) {
+        self.open.send_modify(|open| _ = open.remove(&self.display));
+    }
+}
+
 /// Stops reading a display once the sharing stops, though the viewer may not be asking for it, or be
 /// reached.
 fn close_once_stopped<C: Capture>(
@@ -315,6 +347,7 @@ fn close_once_stopped<C: Capture>(
 struct Reader<C> {
     /// Dropped with it, which is how others know it is closed.
     _open: watch::Sender<()>,
+    _one: One,
     capture: C,
     /// What was read and is not queued yet.
     read: Option<Arc<Image>>,

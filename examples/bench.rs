@@ -11,7 +11,7 @@
 //! `bench desktop [<x> <y>]` stands in for a desktop instead: it takes over every display, and draws on each
 //! from its own memory, starting at `x`, `y` of it. It ends once there is a file `/tmp/end`. `bench events` says what
 //! the pointer does, and `bench lock` gives the console a layout that switches to another, until `bench unlock`.
-//! `bench graphics` takes the console from what is shown, until `bench console`.
+//! `bench pasting` pastes, as another program does. `bench graphics` takes the console from what is shown, until `bench console`.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {}
@@ -24,6 +24,7 @@ async fn main() {
         Some("events") => events(),
         Some("lock") => lock(true),
         Some("unlock") => lock(false),
+        Some("pasting") => pasting(),
         Some("graphics") => graphics(true),
         Some("console") => graphics(false),
         _ => linux::run().await,
@@ -41,6 +42,15 @@ fn lock(on: bool) {
     let entry = [0u8, 58, low, high];
     set(SET, entry.as_ptr() as libc::c_ulong);
     println!("DONE {}", if on { "lock" } else { "unlock" });
+}
+
+/// Pastes on the console, as another program does, which waits for as long as nothing there reads.
+#[cfg(target_os = "linux")]
+fn pasting() {
+    /// `TIOCLINUX`, and its `TIOCL_PASTESEL`, from `linux/tiocl.h`.
+    const ASK: libc::Ioctl = 0x541c;
+    let paste = [3u8];
+    set(ASK, paste.as_ptr() as libc::c_ulong);
 }
 
 /// Takes the console from what is shown, as a desktop does, or gives it back.

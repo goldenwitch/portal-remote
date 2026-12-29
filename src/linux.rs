@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::{Capture, Display, Image, Input, NoPicture, NotDone, Point, System};
 use kms::NotRead;
@@ -208,12 +208,22 @@ fn hidden(card: &Path) -> Display {
     }
 }
 
-/// Runs what waits for the kernel away from the session's tasks.
+/// Runs what waits for the kernel away from the session's tasks. What no one waits for any more doesn't start, and
+/// only so many run at once, since one that has started can't be cut short.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, NoPicture> {
-    let done = tokio::task::spawn_blocking(work).await;
-    done.map_err(|_| NoPicture::Unreadable("the display could not be read".to_owned()))
+    static ROOM: Semaphore = Semaphore::const_new(4);
+    let room = ROOM.acquire().await.expect("it is never closed");
+    let waiting = Arc::new(());
+    let wanted = Arc::downgrade(&waiting);
+    let done = tokio::task::spawn_blocking(move || {
+        let _room = room;
+        (wanted.strong_count() > 0).then(work)
+    });
+    let done = done.await.ok().flatten();
+    drop(waiting);
+    done.ok_or_else(|| NoPicture::Unreadable("the display could not be read".to_owned()))
 }
 
 impl Default for Linux {
@@ -381,5 +391,31 @@ impl Capture for Reading {
                 Err(NotRead::Unreadable { why, .. }) => return Err(NoPicture::Unreadable(why)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// Those that wait behind reads that take long, and are given up on, never start.
+    #[tokio::test]
+    async fn a_read_that_no_one_waits_for_does_not_start() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut reads = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let started = started.clone();
+            reads.spawn(blocking(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(100));
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reads.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(started.load(Ordering::SeqCst) <= 4);
+        assert_eq!(blocking(|| 5).await, Ok(5));
     }
 }

@@ -82,9 +82,11 @@ while read -r line; do
     console) bench console ;;
     words) printf '\033[2J\033[10;11Halpha bravo charlie\033[25;61Hdelta echo\033[14;1H' >/dev/tty1; echo "DONE words" ;;
     told) printf '\033[?1000h' >/dev/tty1; echo "DONE told" ;;
+    pasting) bench pasting & pasting=$!; sleep 1; echo "DONE pasting" ;;
     rest) sleep 1; echo "DONE rest" ;;
     deaf) kill -STOP $(cat /tmp/reader); echo "DONE deaf" ;;
-    heard) kill -CONT $(cat /tmp/reader); echo "DONE heard" ;;
+    # A key pressed while a paste waits can have the kernel wait for itself, so the other's ends first.
+    heard) kill $pasting; sleep 1; kill -CONT $(cat /tmp/reader); echo "DONE heard" ;;
     fill) (printf '\033[2J\033[H'; for row in $(seq 29); do printf '%079d\r\n' $row; done) >/dev/tty1; echo "DONE fill" ;;
     untold) printf '\033[?1000l' >/dev/tty1; echo "DONE untold" ;;
     unplug*) for card in /sys/class/drm/card*-${line#unplug }; do echo off >$card/status; done; echo "DONE unplug" ;;
@@ -354,6 +356,13 @@ class Machine:
         told = [' '.join(self.ask(f'paste {display} 0 0')) for _ in range(4)]
         self.check("isn't reading" in told[-1], f'it was told {told[-1]!r} of what no program read')
         self.check(time.monotonic() - began < 15, 'a program that did not read held it up')
+        # Nor does it where another program's paste waits before ours, which can't be ended then.
+        self.ask('pasting')
+        began = time.monotonic()
+        self.ask(f'paste {display} 0 0')
+        told = ' '.join(self.ask(f'paste {display} 0 0'))
+        self.check('pasted before' in told, f'it was told {told!r} of a paste behind another')
+        self.check(time.monotonic() - began < 15, 'a paste behind another held it up')
         self.ask('heard')
         # It reads what there is first: a console that is full takes no keys.
         time.sleep(2)
