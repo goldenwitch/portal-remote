@@ -160,3 +160,18 @@ async fn releasing_lets_go_of_what_is_held_and_nothing_else() {
     let released = [key(0xe0, false), left(7, false), key(5, true)];
     assert_eq!(computer.done(), [&sent[..], &released].concat());
 }
+
+#[tokio::test(start_paused = true)]
+async fn all_that_is_held_is_released_once_whatever_came_last() {
+    let (viewer, computer, shared) = let_in().await;
+    ready(&viewer).await;
+    let sent = [key(5, true), key(5, false), left(7, true), key(4, true)];
+    for input in sent.clone() {
+        viewer.send(input).unwrap();
+    }
+    idle().await;
+    shared.shown_notices();
+    idle().await;
+    let released = [key(4, false), left(7, false)];
+    assert_eq!(computer.done(), [&sent[..], &released].concat());
+}

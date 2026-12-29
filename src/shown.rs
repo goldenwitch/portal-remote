@@ -72,20 +72,15 @@ impl Sharing {
         let _ = grip.wait_for(Option::is_none).await;
     }
 
-    fn end(&self, why: &str, leave: bool) {
-        self.standing.send_if_modified(|standing| match standing {
-            Standing::Stopped { leaving, .. } => {
-                let news = leave && !*leaving;
-                *leaving |= leave;
-                news
+    /// For the first reason given: once stopped, every conversation has ended.
+    fn end(&self, why: &str, leaving: bool) {
+        self.standing.send_if_modified(|standing| {
+            let first = !matches!(standing, Standing::Stopped { .. });
+            if first {
+                let reason = reason(why);
+                *standing = Standing::Stopped { reason, leaving };
             }
-            _ => {
-                *standing = Standing::Stopped {
-                    reason: reason(why),
-                    leaving: leave,
-                };
-                true
-            }
+            first
         });
     }
 }

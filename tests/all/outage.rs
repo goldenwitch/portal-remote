@@ -214,3 +214,40 @@ async fn why_one_session_was_stopped_is_not_told_of_the_next() {
     idle().await;
     assert_eq!(refused(), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_loss_while_waiting_to_be_let_in_is_got_over() {
+    let (viewer, computer) = (
+        portal_remote::Viewer::new(),
+        crate::support::Computer::new(),
+    );
+    let shared = session(&viewer, &computer).await;
+    idle().await;
+    shared.viewer_notices();
+    shared.shown_notices();
+    idle().await;
+    shared.mend();
+    idle().await;
+    shared.sharing.allow();
+    ready(&viewer).await;
+    let pressed = viewer.send(key(4, true)).expect("sent");
+    within(pressed.arrived()).await.expect("arrived");
+}
+
+/// A picture asked for before the viewer was let in goes on in the next session.
+#[tokio::test(start_paused = true)]
+async fn a_picture_not_yet_let_in_goes_on_after_the_computer_leaves() {
+    let (viewer, computer) = (
+        portal_remote::Viewer::new(),
+        crate::support::Computer::new(),
+    );
+    let mut picture = viewer.picture("main");
+    let shared = session(&viewer, &computer).await;
+    idle().await;
+    shared.sharing.leave("Restarting.");
+    idle().await;
+    assert_eq!(picture.latest().ended, None);
+    let next = session(&viewer, &computer).await;
+    next.sharing.allow();
+    until(&mut picture, |latest| latest.current).await;
+}

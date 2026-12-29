@@ -190,6 +190,12 @@ mod tests {
     }
 
     #[test]
+    fn black_is_opaque() {
+        let black = Image::black(2, 1).expect("an image");
+        assert_eq!(black.pixels(), [0, 0, 0, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
     fn only_the_tiles_that_differ_are_changed() {
         let before = image();
         let mut now = before.clone();

@@ -89,6 +89,7 @@ async fn an_application_that_drops_its_hold_stops_the_sharing() {
     idle().await;
     drop(shared.sharing);
     idle().await;
+    assert_eq!(*viewer.presence().borrow(), Presence::Apart);
     assert_eq!(computer.done(), [key(4, true), key(4, false)]);
     assert!(viewer.send(key(5, true)).is_err());
 }
@@ -306,7 +307,9 @@ async fn a_mistake_does_not_end_the_control() {
 async fn a_picture_that_cannot_be_asked_for_says_so() {
     let (viewer, _computer, _shared) = let_in().await;
     let mut picture = viewer.picture(&"x".repeat(257));
-    until(&mut picture, |latest| latest.ended.is_some()).await;
+    let latest = until(&mut picture, |latest| latest.ended.is_some()).await;
+    let why = latest.ended.expect("it says so");
+    assert!(why.starts_with("it could not be asked"), "{why}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -393,8 +396,43 @@ async fn a_display_too_many_says_so() {
     }
     let ended = last.latest().ended.expect("it says so");
     assert!(ended.contains("16"), "{ended}");
+    // One that is shown already can be shown again.
+    let mut again = viewer.picture(&names[0]);
+    until(&mut again, |latest| latest.current).await;
     // Once one is let go, there is room.
     pictures.pop();
     let mut last = viewer.picture(&names[16]);
     until(&mut last, |latest| latest.current).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_session_can_finish_once_the_viewer_is_dropped() {
+    let (viewer, _computer, shared) = let_in().await;
+    ready(&viewer).await;
+    drop(viewer);
+    shared.viewing.close();
+    shared.showing.close();
+    within(shared.viewing.finished()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_session_can_finish_once_another_is_joined() {
+    let (viewer, computer, shared) = let_in().await;
+    ready(&viewer).await;
+    let _next = session(&viewer, &computer).await;
+    shared.viewing.close();
+    shared.showing.close();
+    within(shared.viewing.finished()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_session_can_finish_once_the_sharing_was_stopped() {
+    let (viewer, _computer, shared) = let_in().await;
+    ready(&viewer).await;
+    shared.sharing.stop("enough");
+    shared.sharing.leave("goodbye");
+    idle().await;
+    shared.viewing.close();
+    shared.showing.close();
+    within(shared.viewing.finished()).await;
 }

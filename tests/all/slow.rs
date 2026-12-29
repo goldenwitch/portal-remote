@@ -190,3 +190,20 @@ async fn what_is_told_of_inputs_at_random_is_what_was_done() {
         assert!(down.is_empty(), "{seed}: left down {down:?}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn turns_of_the_wheel_in_one_place_add_up() {
+    let scroll = |x, across, along| Input::Scroll {
+        at: at(x),
+        across,
+        along,
+    };
+    let (viewer, computer, _shared) = let_in().await;
+    ready(&viewer).await;
+    // None is sent before all of them wait.
+    for input in [scroll(1, 1, 10), scroll(1, 2, -3), scroll(2, 0, 5)] {
+        viewer.send(input).unwrap();
+    }
+    idle().await;
+    assert_eq!(computer.done(), [scroll(1, 3, 7), scroll(2, 0, 5)]);
+}
