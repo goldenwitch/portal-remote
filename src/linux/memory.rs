@@ -5,127 +5,128 @@
 //! as one of 32. The kernel copies such memory a byte at a time on many computers, so it is read here, by the widest
 //! reads there are.
 //!
-//! The memory can go with its card, and the kernel ends a program that reaches for it then. So it is another process
-//! that reads it, which can be ended.
+//! The memory can go with its card, and the kernel ends a program that reaches for it then. So another process reads
+//! it, which has the program's memory and descriptors, and not copies of them: a copy would keep open what the
+//! program closes meanwhile, and take longer the more memory the program has.
 
-use std::io::{Error, Result};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::fs::File;
+use std::io::{Error, Result, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use memmap2::{Mmap, MmapOptions};
 
 /// The widest read there is, in bytes. Each is of a multiple of it.
 const WIDEST: usize = 32;
 
-/// Where in the memory both processes have what is read starts, behind how it went.
-const HEAD: usize = 64;
-
-/// How it went: this, a number of the kernel's for what failed, or nothing yet.
-const DONE: i32 = -1;
-
 /// Copies `length` bytes of `memory`, from `first`.
 pub fn copy(memory: &OwnedFd, first: usize, length: usize) -> Result<Vec<u8>> {
-    copy_by(Way::widest(), memory, first, length)
-}
-
-fn copy_by(way: Way, memory: &OwnedFd, first: usize, length: usize) -> Result<Vec<u8>> {
-    let before = first % WIDEST;
-    let shared = Shared::new(HEAD + before + length)?;
-    let memory = memory.as_raw_fd();
-    // SAFETY: the new process does nothing but calls into the kernel and copying, which is all that one made from a
-    // program of several threads may do. It reads as far as was mapped, and writes as far as `shared` goes, which is
-    // its own as well. By the first call it ends with this program, and by the next two at once and without a trace
-    // where the memory can't be reached.
+    // SAFETY: the memory is only read, by the kernel and by a process that may be ended for it. What the card draws
+    // meanwhile can only leave part of two pictures in the copy.
     #[allow(unsafe_code)]
-    let process = unsafe {
-        let process = libc::fork();
-        if process == 0 {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            libc::prctl(libc::PR_SET_DUMPABLE, 0);
-            libc::signal(libc::SIGBUS, libc::SIG_DFL);
-            let (read, all) = (libc::PROT_READ, first + length);
-            let from = libc::mmap(ptr::null_mut(), all, read, libc::MAP_SHARED, memory, 0);
-            let how = if from == libc::MAP_FAILED {
-                *libc::__errno_location()
-            } else {
-                let from = from.cast::<u8>().add(first - before);
-                way.copy(from, shared.start.add(HEAD), before + length);
-                DONE
-            };
-            shared.how().store(how, Ordering::Release);
-            libc::_exit(0);
-        }
-        process
-    };
-    if process < 0 {
-        return Err(Error::last_os_error());
-    }
-    wait(process);
-    match shared.how().load(Ordering::Acquire) {
-        DONE => Ok(shared.bytes()[HEAD + before..].to_vec()),
-        0 => Err(Error::other("its memory went away as it was read")),
-        why => Err(Error::from_raw_os_error(why)),
+    let map = unsafe { MmapOptions::new().len(first + length).map(memory) }?;
+    match by_process(Way::widest(), &map, first) {
+        Some(bytes) => Ok(bytes),
+        // No process could be started, or it was ended. The kernel's own way is slow, and says why if it can't either.
+        None => by_kernel(&map[first..]),
     }
 }
 
-/// Waits for a process to end. That it has can be someone else's to know, in a program that waits for any.
-fn wait(process: libc::pid_t) {
-    loop {
-        // SAFETY: nothing is written, as no status is asked for.
-        #[allow(unsafe_code)]
-        let ended = unsafe { libc::waitpid(process, ptr::null_mut(), 0) };
-        if ended >= 0 || Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return;
-        }
-    }
-}
-
-/// Memory that both processes have.
-struct Shared {
-    start: *mut u8,
-    length: usize,
-}
-
-impl Shared {
-    fn new(length: usize) -> Result<Self> {
-        let (both, how) = (
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
-        );
-        // SAFETY: it is new memory, wherever the kernel finds room.
-        #[allow(unsafe_code)]
-        let start = unsafe { libc::mmap(ptr::null_mut(), length, both, how, -1, 0) };
-        if start == libc::MAP_FAILED {
+/// Writes it to a file and reads it back.
+fn by_kernel(memory: &[u8]) -> Result<Vec<u8>> {
+    // SAFETY: the name is a C string, and what is given back is a new file of this program's.
+    #[allow(unsafe_code)]
+    let mut file = unsafe {
+        let file = libc::memfd_create(c"display".as_ptr(), libc::MFD_CLOEXEC);
+        if file < 0 {
             return Err(Error::last_os_error());
         }
-        let start = start.cast();
-        Ok(Self { start, length })
-    }
-
-    fn how(&self) -> &AtomicI32 {
-        // SAFETY: a page starts where a number may, the memory is as long as this, and both only reach for it so.
-        #[allow(unsafe_code)]
-        unsafe {
-            AtomicI32::from_ptr(self.start.cast())
-        }
-    }
-
-    /// All of it, once the other process has ended.
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: it is this long, starts as nothing but zeros, and no one writes to it any more.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::slice::from_raw_parts(self.start, self.length)
-        }
-    }
+        File::from_raw_fd(file)
+    };
+    file.write_all(memory)?;
+    let mut bytes = vec![0; memory.len()];
+    file.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
 }
 
-impl Drop for Shared {
-    fn drop(&mut self) {
-        // SAFETY: it was mapped with this length, and nothing that is borrowed of it is left.
+/// What the other process is to do.
+struct Job {
+    way: Way,
+    from: *const u8,
+    to: *mut u8,
+    length: usize,
+    is_done: AtomicBool,
+}
+
+/// Has another process copy all from `first` on. None if it doesn't.
+fn by_process(way: Way, map: &Mmap, first: usize) -> Option<Vec<u8>> {
+    /// Far more than it uses, with room for the kernel to say that a signal came.
+    const STACK: usize = 1 << 16;
+    // It has the memory, descriptors and folder of this program, which waits for it. No signal says that it ended,
+    // and no one who waits for any other process is told of it.
+    const SHARES: libc::c_int =
+        libc::CLONE_VM | libc::CLONE_VFORK | libc::CLONE_FILES | libc::CLONE_FS;
+    let before = first % WIDEST;
+    let from = &map[first - before..];
+    let mut bytes = vec![0u8; from.len()];
+    let mut stack = vec![0u128; STACK / size_of::<u128>()];
+    let job = Job {
+        way,
+        from: from.as_ptr(),
+        to: bytes.as_mut_ptr(),
+        length: from.len(),
+        is_done: AtomicBool::new(false),
+    };
+    // SAFETY: this thread waits until the process has ended, so all that is borrowed outlives it, and it has this
+    // thread's own memory to itself. It starts with every signal kept from it, so none of the program's handlers
+    // runs in it, and this thread gets its own back after.
+    #[allow(unsafe_code)]
+    unsafe {
+        let (mut all, mut own) = (MaybeUninit::uninit(), MaybeUninit::uninit());
+        libc::sigfillset(all.as_mut_ptr());
+        libc::pthread_sigmask(libc::SIG_SETMASK, all.as_ptr(), own.as_mut_ptr());
+        let top = stack.as_mut_ptr_range().end.cast();
+        let process = libc::clone(read, top, SHARES, (&raw const job).cast_mut().cast());
+        while process > 0
+            && libc::waitpid(process, ptr::null_mut(), libc::__WALL) < 0
+            && Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+        {}
+        libc::pthread_sigmask(libc::SIG_SETMASK, own.as_ptr(), ptr::null_mut());
+    }
+    job.is_done.load(Ordering::Acquire).then(|| {
+        bytes.drain(..before);
+        bytes
+    })
+}
+
+/// All that the other process does, which is to call into the kernel and copy.
+extern "C" fn read(job: *mut libc::c_void) -> libc::c_int {
+    /// The kernel's own way to end a process that reaches for memory that has gone can end each that has the same.
+    extern "C" fn end(_signal: libc::c_int) {
+        // SAFETY: it ends only the process that calls it.
         #[allow(unsafe_code)]
         unsafe {
-            libc::munmap(self.start.cast(), self.length)
-        };
+            libc::_exit(1)
+        }
+    }
+    // SAFETY: the job outlives this process, and the memory it is of is good for its length, or the kernel says by a
+    // signal that it isn't. What becomes of signals is each process's own.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut gone = MaybeUninit::uninit();
+        libc::sigemptyset(gone.as_mut_ptr());
+        for signal in [libc::SIGBUS, libc::SIGSEGV] {
+            libc::signal(signal, end as *const () as libc::sighandler_t);
+            libc::sigaddset(gone.as_mut_ptr(), signal);
+        }
+        libc::sigprocmask(libc::SIG_UNBLOCK, gone.as_ptr(), ptr::null_mut());
+        let job = &*job.cast::<Job>();
+        job.way.copy(job.from, job.to, job.length);
+        job.is_done.store(true, Ordering::Release);
+        libc::_exit(0)
     }
 }
 
@@ -227,10 +228,6 @@ unsafe fn sse41(from: *const u8, to: *mut u8, length: usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-    use std::io::Write;
-    use std::os::fd::FromRawFd;
-
     use super::*;
 
     /// Memory that holds `bytes`, as a driver gives it.
@@ -250,14 +247,17 @@ mod tests {
     fn what_is_copied_is_what_there_is() {
         let bytes: Vec<u8> = (0..20_000u32).map(|n| (n * n / 7) as u8).collect();
         let memory = memory(&bytes);
-        for way in Way::all() {
-            for (first, length) in [(0, 20_000), (0, 1), (5, 40), (33, 64), (4099, 9001)] {
-                let copied = copy_by(way, &memory, first, length).expect("copied");
-                assert!(
-                    copied == bytes[first..first + length],
-                    "{way:?} {first} {length}"
-                );
+        for (first, length) in [(0, 20_000), (0, 1), (5, 40), (33, 64), (4099, 9001)] {
+            let there = &bytes[first..first + length];
+            // SAFETY: no one writes to it.
+            #[allow(unsafe_code)]
+            let map = unsafe { MmapOptions::new().len(first + length).map(&memory) };
+            let map = map.expect("mapped");
+            for way in Way::all() {
+                let copied = by_process(way, &map, first).expect("copied");
+                assert!(copied == there, "{way:?} {first} {length}");
             }
+            assert!(by_kernel(&map[first..]).expect("copied") == there);
         }
     }
 
@@ -265,7 +265,8 @@ mod tests {
     #[test]
     fn memory_that_goes_away_ends_the_read_and_not_the_program() {
         let memory = memory(&[7; 5000]);
-        assert!(copy(&memory, 0, 100_000).is_err());
+        let why = copy(&memory, 0, 100_000).expect_err("most of it isn't there");
+        assert_eq!(why.raw_os_error(), Some(libc::EFAULT));
         assert_eq!(copy(&memory, 0, 5000).expect("copied"), [7; 5000]);
     }
 

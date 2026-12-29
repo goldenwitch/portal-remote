@@ -452,11 +452,13 @@ fn copy(memory: &OwnedFd, first: usize, length: usize) -> std::io::Result<Vec<u8
     let sync = |flags: u64| {
         // SAFETY: the kernel reads one u64 where it is told to, which outlives the call.
         #[allow(unsafe_code)]
-        unsafe {
-            libc::ioctl(memory.as_raw_fd(), SYNC, &raw const flags)
-        };
+        let ask = || unsafe { libc::ioctl(memory.as_raw_fd(), SYNC, &raw const flags) };
+        // A signal can cut it short.
+        while ask() < 0
+            && let Some(libc::EINTR | libc::EAGAIN) = std::io::Error::last_os_error().raw_os_error()
+        {
+        }
     };
-    // The card may be drawing meanwhile, which can only leave part of two pictures in the copy.
     sync(READ);
     let copied = memory::copy(memory, first, length);
     sync(READ | END);
