@@ -365,11 +365,13 @@ class Machine:
         self.check(time.monotonic() - began < 15, 'a paste behind another held it up')
         self.ask('heard')
         # It reads what there is first: a console that is full takes no keys.
-        time.sleep(2)
-        said = self.ask('text enough', 'DONE text')
-        time.sleep(1)
-        said += self.ask('words')
-        self.check(any(line.startswith('TYPED') and 'enough' in line for line in said), 'nothing could be typed after that')
+        patience = time.monotonic() + 60
+        typed = False
+        while not typed and time.monotonic() < patience:
+            said = self.ask('text enough', 'DONE text') + self.ask('rest')
+            typed = any(line.startswith('TYPED') and 'enough' in line for line in said)
+        self.check(typed, 'nothing could be typed after that')
+        self.ask('words')
 
     def size(self):
         """How large the first display is."""
