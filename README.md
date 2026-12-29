@@ -25,6 +25,10 @@ ci/spdx.sh
 
 CI runs these on Linux and Windows.
 
+`cargo bench` measures how far the viewer lags behind with both sides in one program: what typing takes to show, how old a
+changing picture is, and how long a still one takes to be exact. It is what Portal Remote takes by itself, to compare
+measures over a network with.
+
 `bench/linux.py` boots virtual machines with different graphics cards, and checks that the viewer
 sees exactly what each one's monitor shows, and that what it types arrives. It needs root, and says what else.
 

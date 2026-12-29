@@ -41,3 +41,7 @@ contracts-portal = { git = "https://github.com/goldenwitch/portal-contracts", br
 portal = { git = "https://github.com/goldenwitch/portal", branch = "main", features = ["testing"] }
 portal-dropspot = { git = "https://github.com/goldenwitch/portal", branch = "main", features = ["testing"] }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[[bench]]
+name = "lag"
+harness = false
