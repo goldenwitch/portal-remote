@@ -34,8 +34,9 @@ limit picture 16
 cancel picture viewer 256
 
 # Using the computer. Taking says that the shown side does the inputs that are sent with this number, Took
-# how many of them it has done with in all, and Broken that it does no more until it is asked again, and why. Skipped says that one of them,
-# by its place among them from 1, was not done at all, and why. It comes before the Took that counts it.
+# how many of them it has done with in all, and Broken that it does no more until it is asked again, and
+# why. Skipped says that one of them, by its place among them from 1, was not done at all, and why. It
+# comes before the Took that counts it.
 kind control = viewer:Control(number u64) deciding
 deciding = shown:Stopped(reason text 1024) / shown:Broken(reason text 1024) / shown:Taking controlling
 controlling = shown:Took(through u64) controlling / shown:Skipped(place u64, reason text 1024) controlling
