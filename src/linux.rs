@@ -16,6 +16,7 @@ mod console;
 mod fbdev;
 mod keys;
 mod kms;
+mod memory;
 mod pixels;
 mod uinput;
 

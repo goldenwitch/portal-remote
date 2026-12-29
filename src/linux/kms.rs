@@ -4,17 +4,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirEntryExt, FileExt};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::DirEntryExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use drm::Device as _;
 use drm::buffer::DrmModifier;
 use drm::control::{Device as _, GetPlanarFramebufferError, connector, crtc, framebuffer};
-use memmap2::MmapOptions;
 
+use super::memory;
 use super::pixels::{Format, Raw};
 use crate::Display;
 
@@ -453,32 +452,17 @@ fn copy(memory: &OwnedFd, first: usize, length: usize) -> std::io::Result<Vec<u8
     let sync = |flags: u64| {
         // SAFETY: the kernel reads one u64 where it is told to, which outlives the call.
         #[allow(unsafe_code)]
-        unsafe {
-            libc::ioctl(memory.as_raw_fd(), SYNC, &raw const flags)
-        };
-    };
-    // SAFETY: the memory is only read, by the kernel. The card may be drawing meanwhile, which can only leave part
-    // of two pictures in the copy.
-    #[allow(unsafe_code)]
-    let map = unsafe { MmapOptions::new().len(first + length).map(memory) }?;
-    // SAFETY: the name is a C string, and what is given back is a new file of this program's.
-    #[allow(unsafe_code)]
-    let mut file = unsafe {
-        let file = libc::memfd_create(c"display".as_ptr(), libc::MFD_CLOEXEC);
-        if file < 0 {
-            return Err(std::io::Error::last_os_error());
+        let ask = || unsafe { libc::ioctl(memory.as_raw_fd(), SYNC, &raw const flags) };
+        // A signal can cut it short.
+        while ask() < 0
+            && let Some(libc::EINTR | libc::EAGAIN) = std::io::Error::last_os_error().raw_os_error()
+        {
         }
-        File::from_raw_fd(file)
     };
-    // Written to a file and read back, since the kernel answers with an error where the memory can't be reached,
-    // and this program would be ended for reaching for it.
     sync(READ);
-    let written = file.write_all(&map[first..]);
+    let copied = memory::copy(memory, first, length);
     sync(READ | END);
-    written?;
-    let mut bytes = vec![0; length];
-    file.read_exact_at(&mut bytes, 0)?;
-    Ok(bytes)
+    copied
 }
 
 #[cfg(test)]
