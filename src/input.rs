@@ -66,7 +66,7 @@ pub enum Input {
 
 /// A key or a button that can be held down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Held {
+pub(crate) enum Held {
     Key(u64),
     Button(Button),
 }

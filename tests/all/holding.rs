@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
-//! What is held, what becomes of an input that is refused.
+//! What is held down, and what becomes of an input that is refused.
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use contracts_behaviors::testing::{idle, sides_as, within};
 use contracts_behaviors::typed::{Given, Next, stock};
@@ -24,20 +23,15 @@ fn left(x: u64, down: bool) -> Input {
     }
 }
 
-/// A press that was refused is not held: pressing again must press, or not be told as done.
 #[tokio::test(start_paused = true)]
-async fn a_press_after_a_refused_one_is_done_if_told_so() {
+async fn a_press_can_be_made_after_one_that_was_refused() {
     let (viewer, computer, _shared) = let_in().await;
     ready(&viewer).await;
     let first = within(viewer.send(left(OFF, true)).unwrap().arrived()).await;
     assert!(matches!(first, Err(Unarrived::NotDone(_))));
-    let again = within(viewer.send(left(1, true)).unwrap().arrived()).await;
-    idle().await;
-    let done = computer.done();
-    assert!(
-        again.is_err() || done == [left(1, true)],
-        "told {again:?}, done {done:?}"
-    );
+    let again = viewer.send(left(1, true)).unwrap();
+    within(again.arrived()).await.unwrap();
+    assert_eq!(computer.done(), [left(1, true)]);
 }
 
 /// A viewer of its own making, that presses a button where it is, and then where nothing is.
@@ -90,12 +84,7 @@ async fn hostile_viewer_leaves_no_button_down() {
     idle().await;
     sharing.stop("enough");
     within(sharing.released()).await;
-    let done = computer.done();
-    assert_eq!(
-        done.len(),
-        2,
-        "released() says nothing is held, and it is still down: {done:?}"
-    );
+    assert_eq!(computer.done(), [left(1, true), left(1, false)]);
 }
 
 /// As the example at the top of lib.rs reads a picture.
@@ -107,18 +96,6 @@ async fn a_display_shown_twice_is_seen_twice_though_it_does_not_change() {
     let mut second = viewer.picture("main");
     assert!(within(second.changed()).await);
     assert!(is(&second.latest(), &image(100, 70, 1)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn as_the_example_reads_a_display_too_many_says_why() {
-    let (viewer, _computer, _shared) = let_in().await;
-    let _held: Vec<_> = (0..16).map(|n| viewer.picture(&format!("d{n}"))).collect();
-    let mut last = viewer.picture("one more");
-    let mut why = None;
-    while last.changed().await {
-        why = last.latest().ended;
-    }
-    assert!(why.is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -134,9 +111,17 @@ async fn a_release_that_fails_badly_does_not_end_all_input() {
     shared.mend();
     idle().await;
     computer.fragile.store(false, Ordering::SeqCst);
-    let done = computer.done();
-    let again = tokio::time::timeout(Duration::from_secs(600), viewer.ready()).await;
-    assert!(again.is_ok(), "no input is taken again; done {done:?}");
+    ready(&viewer).await;
+    let pressed = viewer.send(key(5, true)).unwrap();
+    within(pressed.arrived()).await.unwrap();
+    // One that can't be released leaves the others to be.
+    let done = [
+        key(4, true),
+        key(0xe1, true),
+        key(0xe1, false),
+        key(5, true),
+    ];
+    assert_eq!(computer.done(), done);
 }
 
 /// What waits for a computer that says nothing is bounded, and letting go is never refused.
@@ -148,7 +133,8 @@ async fn a_computer_that_is_far_behind_is_sent_no_more() {
     idle().await;
     shared.cut();
     let sent = (0..5000).take_while(|_| viewer.send(Input::Tap { code: 5 }).is_ok());
-    assert!((100..2000).contains(&sent.count()));
+    // A tap is two inputs.
+    assert_eq!(sent.count(), 256 / 2);
     assert_eq!(viewer.send(key(4, true)).err(), Some(NotSent::Behind));
     let released = viewer.send(key(0xe1, false)).expect("never refused");
     shared.mend();

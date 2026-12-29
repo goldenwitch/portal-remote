@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! What happens where the connection or the computer is slow, or an input is cut short.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use contracts_behaviors::testing::{idle, within};
-use portal_remote::{Button, Input, NotSent, Point};
+use portal_remote::{Button, Input, Point, Unarrived};
 use tokio::time::Instant;
 
-use crate::support::{LATENCY, key, let_in, ready};
+use crate::support::{LATENCY, OFF, key, let_in, ready};
 
 fn at(x: u64) -> Point {
     Point {
@@ -63,86 +64,66 @@ async fn a_release_not_done_can_be_done_again() {
     computer.sticky.store(true, Ordering::SeqCst);
     let first = within(viewer.send(key(4, false)).unwrap().arrived()).await;
     assert!(first.is_err());
-    let again = within(viewer.send(key(4, false)).unwrap().arrived()).await;
-    let done = computer.done();
-    assert!(
-        again.is_err() || done.last() == Some(&key(4, false)),
-        "told {again:?}, done {done:?}"
-    );
+    let again = viewer.send(key(4, false)).unwrap();
+    within(again.arrived()).await.unwrap();
+    assert_eq!(computer.done(), [key(4, true), key(4, false)]);
 }
 
-/// Does `what` every `every` for a minute, with `latency` each way. When an input is refused, and the longest an
-/// input took.
-async fn slow(
-    latency: u64,
-    every: u64,
-    what: impl Fn(u64) -> Vec<Input>,
-) -> (Option<Duration>, Duration) {
+/// Does `what` every 8 milliseconds for a minute, with `latency` each way. None is refused, and each has arrived a few
+/// round trips later.
+async fn keeps_up(latency: u64, what: impl Fn(u64) -> Vec<Input>) {
     LATENCY.set(ms(latency));
     let (viewer, _computer, _shared) = let_in().await;
     ready(&viewer).await;
-    let start = Instant::now();
-    let worst = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-    for tick in 0..60_000 / every {
+    let mut arrivals = Vec::new();
+    for tick in 0..60_000 / 8 {
         for input in what(tick) {
-            match viewer.send(input) {
-                Ok(arrival) => {
-                    let (worst, sent) = (worst.clone(), Instant::now());
-                    tokio::spawn(async move {
-                        if arrival.arrived().await.is_ok() {
-                            let mut worst = worst.lock().unwrap();
-                            *worst = sent.elapsed().max(*worst);
-                        }
-                    });
-                }
-                Err(NotSent::Behind) => return (Some(start.elapsed()), *worst.lock().unwrap()),
-                Err(other) => panic!("{other:?}"),
-            }
+            let arrival = viewer.send(input).expect("not refused");
+            let sent = Instant::now();
+            arrivals.push(tokio::spawn(async move {
+                arrival.arrived().await.expect("arrived");
+                sent.elapsed()
+            }));
         }
-        tokio::time::sleep(ms(every)).await;
+        tokio::time::sleep(ms(8)).await;
     }
-    (None, *worst.lock().unwrap())
+    for arrival in arrivals {
+        let took = arrival.await.unwrap();
+        assert!(took < ms(latency * 6), "{took:?}");
+    }
 }
 
-async fn typing_and_moving(latency: u64) {
-    // A move 125 times a second and 10 keys a second.
-    let it = slow(latency, 8, |tick| {
-        let mut all = vec![Input::Move(at(tick % 90))];
-        if tick % 12 == 0 {
-            all.push(Input::Tap { code: 4 });
-        }
-        all
-    })
-    .await;
-    assert_eq!(it.0, None, "{it:?}");
-}
-#[tokio::test(start_paused = true)]
-async fn slow_one_person_types_and_moves_50() {
-    typing_and_moving(50).await
-}
-#[tokio::test(start_paused = true)]
-async fn slow_one_person_types_and_moves_300() {
-    typing_and_moving(300).await
+/// Moves 125 times a second, and 10 keys a second.
+fn typing_and_moving(tick: u64) -> Vec<Input> {
+    let mut all = vec![Input::Move(at(tick % 90))];
+    if tick.is_multiple_of(12) {
+        all.push(Input::Tap { code: 4 });
+    }
+    all
 }
 
 #[tokio::test(start_paused = true)]
-async fn slow_one_person_scrolls() {
-    let it = slow(300, 8, |_| {
-        vec![Input::Scroll {
-            at: at(1),
-            across: 0,
-            along: 10,
-        }]
-    })
-    .await;
-    assert!(it.0.is_none(), "{it:?}");
+async fn typing_and_moving_keep_up_over_50_ms() {
+    keeps_up(50, typing_and_moving).await;
+}
+#[tokio::test(start_paused = true)]
+async fn typing_and_moving_keep_up_over_300_ms() {
+    keeps_up(300, typing_and_moving).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn scrolling_keeps_up_over_300_ms() {
+    let scroll = |_| Input::Scroll {
+        at: at(1),
+        across: 0,
+        along: 10,
+    };
+    keeps_up(300, |tick| vec![scroll(tick)]).await;
 }
 
 /// Inputs at random: what is told of each must match what was done, and nothing is down at the end.
 #[tokio::test(start_paused = true)]
-async fn fuzz() {
-    use portal_remote::Unarrived;
-    use std::collections::BTreeSet;
+async fn what_is_told_of_inputs_at_random_is_what_was_done() {
     for seed in 1..30u64 {
         let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut pick = |n: u64| {
@@ -156,7 +137,7 @@ async fn fuzz() {
         ready(&viewer).await;
         let mut told = Vec::new();
         for id in 0..150u64 {
-            let off = if pick(4) == 0 { 5000 } else { 0 };
+            let off = if pick(4) == 0 { OFF } else { 0 };
             let x = off + id;
             let input = match pick(9) {
                 0..=2 => left(x, pick(2) == 0),

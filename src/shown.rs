@@ -146,7 +146,7 @@ async fn while_let_in<T>(
 /// when it is lost.
 pub fn shown<Y: System>(system: Arc<Y>, connection: Connection) -> (ShownBindings<Y>, Sharing) {
     let (sharing, standing) = watch::channel(Standing::Asked);
-    let hands = Arc::new(Hands {
+    let keys = Arc::new(Keys {
         system: system.clone(),
         standing: standing.clone(),
         connection,
@@ -154,15 +154,15 @@ pub fn shown<Y: System>(system: Arc<Y>, connection: Connection) -> (ShownBinding
         holding: tokio::sync::Mutex::default(),
     });
     let bindings = remote::shown::Bindings {
-        control: controls(&hands),
+        control: controls(&keys),
         displays: lists(&system, &standing),
-        input: takes(&hands),
+        input: takes(&keys),
         layout: lays(&system, &standing),
         picture: draws(&system, &standing),
     };
     let sharing = Sharing {
         standing: sharing,
-        grip: hands.grip.subscribe(),
+        grip: keys.grip.subscribe(),
     };
     (bindings, sharing)
 }
@@ -495,7 +495,7 @@ struct Holding {
 }
 
 /// What presses the computer's keys for the viewer.
-struct Hands<Y> {
+struct Keys<Y> {
     system: Arc<Y>,
     standing: Standings,
     connection: Connection,
@@ -505,7 +505,7 @@ struct Hands<Y> {
     holding: tokio::sync::Mutex<Holding>,
 }
 
-impl<Y: System> Hands<Y> {
+impl<Y: System> Keys<Y> {
     /// Starts taking inputs for `grip`, unless the viewer has been stopped. A task of its own ends it: a
     /// source is not asked again until its last answer is written, which a lost connection prevents.
     async fn begin(self: &Arc<Self>, grip: &Arc<Grip>) -> Result<(), String> {
@@ -519,17 +519,17 @@ impl<Y: System> Hands<Y> {
             let _holding = self.holding.lock().await;
             self.grip.send_replace(Some(grip.clone()));
         }
-        let (hands, grip) = (self.clone(), grip.clone());
+        let (keys, grip) = (self.clone(), grip.clone());
         tokio::spawn(async move {
             let why = tokio::select! {
                 biased;
-                why = stopped(hands.standing.clone()) => why,
+                why = stopped(keys.standing.clone()) => why,
                 why = grip.over() => why,
-                () = hands.connection.broken_since(losses) => "the connection was lost".to_owned(),
+                () = keys.connection.broken_since(losses) => "the connection was lost".to_owned(),
             };
             grip.end(&why);
-            hands.release().await;
-            hands.grip.send_replace(None);
+            keys.release().await;
+            keys.grip.send_replace(None);
             grip.progress
                 .send_modify(|progress| progress.stopped = grip.over.borrow().clone());
         });
@@ -611,8 +611,8 @@ impl<Y: System> Hands<Y> {
     }
 }
 
-fn controls<Y: System>(hands: &Arc<Hands<Y>>) -> control::Shown<Grip> {
-    let starting = hands.clone();
+fn controls<Y: System>(keys: &Arc<Keys<Y>>) -> control::Shown<Grip> {
+    let starting = keys.clone();
     control::Shown::new(control::ShownSources {
         context: |asked: &remote::Control| Grip {
             number: asked.number,
@@ -620,9 +620,9 @@ fn controls<Y: System>(hands: &Arc<Hands<Y>>) -> control::Shown<Grip> {
             progress: watch::Sender::new(Progress::default()),
         },
         deciding: move |grip: Arc<Grip>, _| {
-            let hands = starting.clone();
+            let keys = starting.clone();
             stock::once(async move {
-                let begun = while_let_in(&hands.standing, hands.begin(&grip));
+                let begun = while_let_in(&keys.standing, keys.begin(&grip));
                 match begun.await {
                     Ok(()) => remote::Taking.into(),
                     Err(reason) => remote::Refused { reason }.into(),
@@ -678,15 +678,15 @@ impl Source<control::Controlling> for Teller {
 }
 
 /// Takes the inputs of the grip with their number, in order, each once the one before it is done.
-fn takes<Y: System>(hands: &Arc<Hands<Y>>) -> input::Shown<Option<Arc<Grip>>> {
-    let current = hands.grip.subscribe();
+fn takes<Y: System>(keys: &Arc<Keys<Y>>) -> input::Shown<Option<Arc<Grip>>> {
+    let current = keys.grip.subscribe();
     let taker = move || {
-        let hands = hands.clone();
+        let keys = keys.clone();
         move |grip: Arc<Option<Arc<Grip>>>, input: Result<Input, &'static str>| {
-            let hands = hands.clone();
+            let keys = keys.clone();
             async move {
                 if let Some(grip) = &*grip {
-                    hands.take(grip, input).await;
+                    keys.take(grip, input).await;
                 }
             }
         }

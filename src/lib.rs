@@ -26,7 +26,8 @@ mod viewer;
 
 pub use connection::{Connection, Link};
 pub use image::Image;
-pub use input::{Button, Held, Input, Point};
+use input::Held;
+pub use input::{Button, Input, Point};
 pub use shown::{Sharing, shown};
 pub use system::{Capture, Display, Layout, NotDone, System};
 pub use viewer::{
