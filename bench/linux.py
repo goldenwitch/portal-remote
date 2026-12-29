@@ -5,11 +5,12 @@ monitor shows, as QEMU says, and what it types against what arrives.
 
     bench/linux.py [--keep <folder>] [<machine>...]
 
-Each machine has a different graphics card, and boots Ubuntu's kernel. They run side by side, without KVM where
-there is none. Needs, on Ubuntu 24.04: qemu-system-x86, ovmf, busybox-static, cpio, zstd, musl-tools,
+Each machine has a different graphics card, and boots Ubuntu's kernel. As many run side by side as there are
+processors, without KVM where there is none. Needs, on Ubuntu 24.04: qemu-system-x86, ovmf, busybox-static, cpio, zstd, musl-tools,
 linux-image-generic, and Rust's x86_64-unknown-linux-musl target. Reading the kernel needs root.
 """
 import argparse
+import concurrent.futures
 import glob
 import json
 import os
@@ -409,6 +410,12 @@ class Machine:
             self.over.cancel()
 
 
+def run(name, folder, built):
+    machine = Machine(name, folder, *built)
+    machine.run()
+    return machine
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--keep', help='keeps the pictures and what each machine said here')
@@ -421,13 +428,10 @@ def main():
         folder = os.path.abspath(asked.keep) if asked.keep else temporary
         os.makedirs(folder, exist_ok=True)
         built = image(temporary)
-        machines = [Machine(name, folder, *built) for name in asked.machines or MACHINES]
         began = time.monotonic()
-        running = [threading.Thread(target=machine.run) for machine in machines]
-        for one in running:
-            one.start()
-        for one in running:
-            one.join()
+        # More at once than there are processors would keep each other waiting.
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            machines = list(pool.map(lambda name: run(name, folder, built), asked.machines or MACHINES))
     for machine in machines:
         print(f'{"FAILED" if machine.failed else "ok":7}{machine.name}')
         for what in machine.failed:
