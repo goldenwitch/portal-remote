@@ -10,10 +10,11 @@ use std::time::Duration;
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, Typed, stock};
 use contracts_behaviors::{ConversationId, Refusal, Session};
 use tokio::sync::{Notify, oneshot, watch};
+use tokio::task::JoinHandle;
 
-use crate::plain;
+use crate::image::Size;
 use crate::remote::{self, control, displays, input, picture};
-use crate::{Connection, Display, Held, Image, Input, Link, Point};
+use crate::{Connection, Display, Held, Image, Input, Link, Point, plain, processors};
 
 /// What running the viewer's bindings gives [`Viewer::join`].
 pub type ViewerKinds<S> = remote::viewer::Kinds<S, (), (), ViewerInput, ()>;
@@ -632,6 +633,7 @@ async fn draw<S: Session>(
     let mut drawing: Option<Image> = None;
     let mut is_new = false;
     let mut tiles = BTreeSet::new();
+    let mut inflating = Inflating::default();
     loop {
         let sent = match answers.next().await {
             Ok(sent) => sent,
@@ -645,6 +647,7 @@ async fn draw<S: Session>(
                 }
                 is_new = true;
                 tiles.clear();
+                inflating = Inflating::default();
             }
             picture::Received::Tile(remote::Tile { x, y, data }) => {
                 if drawing.is_none() {
@@ -653,18 +656,20 @@ async fn draw<S: Session>(
                 let Some(onto) = &mut drawing else {
                     return wrong();
                 };
-                let Some(pixels) = onto.inflate(x, y, &data) else {
-                    return wrong();
-                };
-                if !tiles.insert((x, y)) {
+                if !onto.size().has(x, y) || !tiles.insert((x, y)) {
                     return wrong();
                 }
-                onto.draw(x, y, &pixels);
+                if inflating.add((x, y, data), onto).await.is_none() {
+                    return wrong();
+                }
             }
             picture::Received::Drawn => {
-                let drawn = drawing.take();
-                if is_new && drawn.as_ref().map(Image::tiles) != Some(tiles.len()) {
-                    return wrong();
+                let mut drawn = drawing.take();
+                if let Some(onto) = &mut drawn {
+                    let all = !is_new || tiles.len() == onto.size().tiles();
+                    if !all || inflating.finish(onto).await.is_none() {
+                        return wrong();
+                    }
                 }
                 is_new = false;
                 tiles.clear();
@@ -683,6 +688,67 @@ async fn draw<S: Session>(
                 return None;
             }
         }
+    }
+}
+
+/// A tile, by its place, and its bytes.
+type Tile = (u64, u64, Vec<u8>);
+
+/// How many tiles are inflated at once by one thread, which takes a while to wake.
+const TOGETHER: usize = 8;
+
+/// Tiles that are inflated as more arrive, on as many threads as there are processors.
+#[derive(Default)]
+struct Inflating {
+    /// Those not given to a thread yet.
+    waiting: Vec<Tile>,
+    /// Those that are, none where one is not a tile.
+    under_way: VecDeque<JoinHandle<Option<Vec<Tile>>>>,
+}
+
+impl Inflating {
+    /// Takes one more tile, and draws those that are ready on `onto`. None if one is not a tile.
+    async fn add(&mut self, tile: Tile, onto: &mut Image) -> Option<()> {
+        self.waiting.push(tile);
+        if self.waiting.len() < TOGETHER {
+            return Some(());
+        }
+        let (size, tiles) = (onto.size(), std::mem::take(&mut self.waiting));
+        let inflated = tokio::task::spawn_blocking(move || inflate(size, tiles));
+        self.under_way.push_back(inflated);
+        while self.under_way.front().is_some_and(JoinHandle::is_finished)
+            || self.under_way.len() > processors() * 2
+        {
+            self.draw_first(onto).await?;
+        }
+        Some(())
+    }
+
+    /// Draws all that is left.
+    async fn finish(&mut self, onto: &mut Image) -> Option<()> {
+        let last = inflate(onto.size(), std::mem::take(&mut self.waiting))?;
+        while !self.under_way.is_empty() {
+            self.draw_first(onto).await?;
+        }
+        draw_all(&last, onto);
+        Some(())
+    }
+
+    async fn draw_first(&mut self, onto: &mut Image) -> Option<()> {
+        let tiles = self.under_way.pop_front()?.await.ok()??;
+        draw_all(&tiles, onto);
+        Some(())
+    }
+}
+
+fn inflate(size: Size, tiles: Vec<Tile>) -> Option<Vec<Tile>> {
+    let inflated = |(x, y, data): Tile| Some((x, y, size.inflate(x, y, &data)?));
+    tiles.into_iter().map(inflated).collect()
+}
+
+fn draw_all(tiles: &[Tile], onto: &mut Image) {
+    for (x, y, pixels) in tiles {
+        onto.draw(*x, *y, pixels);
     }
 }
 

@@ -7,9 +7,13 @@
 
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use tokio::io::{Interest, unix::AsyncFd};
+use tokio::sync::watch;
 
 use crate::{Button, NotDone};
 
@@ -346,4 +350,28 @@ fn wait(process: libc::pid_t, how: libc::c_int) -> bool {
     #[allow(unsafe_code)]
     let ended = unsafe { libc::waitpid(process, std::ptr::null_mut(), how) };
     ended != 0
+}
+
+/// Tells `changed` each time the text console that is shown changes, for as long as the kernel tells of it.
+pub async fn follow(changed: &watch::Sender<()>) {
+    /// How long it waits, so that what a program writes piece by piece is told once.
+    const TOGETHER: Duration = Duration::from_millis(2);
+    // The characters on it. They are news until they are read, and again once one changes.
+    let Ok(console) = File::open("/dev/vcsa") else {
+        return;
+    };
+    // SAFETY: a `File` gives the same descriptor for as long as it is there, and what it is put in keeps it open.
+    #[allow(unsafe_code)]
+    let console = unsafe { AsyncFd::register_with_interest(console, Interest::PRIORITY) };
+    let Ok(console) = console else {
+        return;
+    };
+    while let Ok(mut news) = console.ready(Interest::PRIORITY).await {
+        news.clear_ready();
+        if console.get_ref().read_at(&mut [0; 4], 0).is_err() {
+            return;
+        }
+        changed.send_replace(());
+        tokio::time::sleep(TOGETHER).await;
+    }
 }

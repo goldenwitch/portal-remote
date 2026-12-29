@@ -81,19 +81,15 @@ impl Image {
         (self.width, self.height) == (other.width, other.height)
     }
 
-    /// Where the rows of tile `x`, `y` lie among the pixels, or none past the edges.
-    fn rows(&self, x: u64, y: u64) -> Option<impl Iterator<Item = std::ops::Range<usize>> + use<>> {
-        let left = usize::try_from(x).ok()?.checked_mul(TILE)?;
-        let top = usize::try_from(y).ok()?.checked_mul(TILE)?;
-        if left >= self.width || top >= self.height {
-            return None;
+    pub(crate) fn size(&self) -> Size {
+        Size {
+            width: self.width,
+            height: self.height,
         }
-        let across = TILE.min(self.width - left);
-        let (width, bottom) = (self.width, self.height.min(top + TILE));
-        Some((top..bottom).map(move |row| {
-            let start = (row * width + left) * PIXEL;
-            start..start + across * PIXEL
-        }))
+    }
+
+    fn rows(&self, x: u64, y: u64) -> Option<impl Iterator<Item = std::ops::Range<usize>> + use<>> {
+        self.size().rows(x, y)
     }
 
     /// The tiles that differ from `before`, by how many are left of each and above it, or every tile where there is
@@ -130,9 +126,47 @@ impl Image {
         encoder.finish().expect("writing to memory")
     }
 
-    /// The pixels of tile `x`, `y`, from what [`Image::tile`] gave, or none if it is not a tile of this
-    /// image.
-    pub(crate) fn inflate(&self, x: u64, y: u64, data: &[u8]) -> Option<Vec<u8>> {
+    /// Draws tile `x`, `y`, from the pixels [`Size::inflate`] gave.
+    pub(crate) fn draw(&mut self, x: u64, y: u64, pixels: &[u8]) {
+        let mut from = pixels;
+        for row in self.rows(x, y).into_iter().flatten() {
+            let (now, rest) = from.split_at(row.len());
+            self.pixels[row].copy_from_slice(now);
+            from = rest;
+        }
+    }
+}
+
+/// How large an image is, which is all that says where its tiles are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Size {
+    width: usize,
+    height: usize,
+}
+
+impl Size {
+    /// Where the rows of tile `x`, `y` lie among the pixels, or none past the edges.
+    fn rows(self, x: u64, y: u64) -> Option<impl Iterator<Item = std::ops::Range<usize>> + use<>> {
+        let left = usize::try_from(x).ok()?.checked_mul(TILE)?;
+        let top = usize::try_from(y).ok()?.checked_mul(TILE)?;
+        if left >= self.width || top >= self.height {
+            return None;
+        }
+        let across = TILE.min(self.width - left);
+        let (width, bottom) = (self.width, self.height.min(top + TILE));
+        Some((top..bottom).map(move |row| {
+            let start = (row * width + left) * PIXEL;
+            start..start + across * PIXEL
+        }))
+    }
+
+    pub(crate) fn has(self, x: u64, y: u64) -> bool {
+        self.rows(x, y).is_some()
+    }
+
+    /// The pixels of tile `x`, `y`, from what [`Image::tile`] gave, or none if it is not a tile of an
+    /// image this large.
+    pub(crate) fn inflate(self, x: u64, y: u64, data: &[u8]) -> Option<Vec<u8>> {
         let length = self.rows(x, y)?.map(|row| row.len()).sum();
         // One byte past a tile is enough to refuse it, however much it would inflate to.
         let mut pixels = Vec::with_capacity(length + 1);
@@ -145,18 +179,8 @@ impl Image {
         (inflated.is_ok() && pixels.len() == length).then_some(pixels)
     }
 
-    /// Draws tile `x`, `y`, from the pixels [`Image::inflate`] gave.
-    pub(crate) fn draw(&mut self, x: u64, y: u64, pixels: &[u8]) {
-        let mut from = pixels;
-        for row in self.rows(x, y).into_iter().flatten() {
-            let (now, rest) = from.split_at(row.len());
-            self.pixels[row].copy_from_slice(now);
-            from = rest;
-        }
-    }
-
     /// How many tiles it is cut into.
-    pub(crate) fn tiles(&self) -> usize {
+    pub(crate) fn tiles(self) -> usize {
         self.width.div_ceil(TILE) * self.height.div_ceil(TILE)
     }
 }
@@ -192,7 +216,10 @@ mod tests {
         let tiles = sent.changed(None);
         assert_eq!(tiles, [(0, 0), (1, 0), (0, 1), (1, 1)]);
         for (x, y) in tiles {
-            let pixels = drawn.inflate(x, y, &sent.tile(x, y)).expect("a tile");
+            let pixels = drawn
+                .size()
+                .inflate(x, y, &sent.tile(x, y))
+                .expect("a tile");
             drawn.draw(x, y, &pixels);
         }
         assert_eq!(drawn, sent);
@@ -221,11 +248,11 @@ mod tests {
         let sent = image();
         let drawn = Image::blank(100, 70).expect("an image");
         // Past the edges, of another tile's size, and not deflated.
-        assert_eq!(drawn.inflate(2, 0, &sent.tile(0, 0)), None);
-        assert_eq!(drawn.inflate(u64::MAX, 0, &sent.tile(0, 0)), None);
-        assert_eq!(drawn.inflate(1, 0, &sent.tile(0, 0)), None);
-        assert_eq!(drawn.inflate(0, 0, &sent.tile(1, 0)), None);
-        assert_eq!(drawn.inflate(0, 0, b"tile"), None);
+        assert_eq!(drawn.size().inflate(2, 0, &sent.tile(0, 0)), None);
+        assert_eq!(drawn.size().inflate(u64::MAX, 0, &sent.tile(0, 0)), None);
+        assert_eq!(drawn.size().inflate(1, 0, &sent.tile(0, 0)), None);
+        assert_eq!(drawn.size().inflate(0, 0, &sent.tile(1, 0)), None);
+        assert_eq!(drawn.size().inflate(0, 0, b"tile"), None);
     }
 
     #[test]

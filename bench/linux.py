@@ -142,7 +142,7 @@ def picture(data):
 
 class Machine:
     def __init__(self, name, folder, kernel, initrd, orders):
-        self.name, self.failed = name, []
+        self.name, self.failed, self.lag = name, [], None
         self.kind = kind = MACHINES[name]
         self.folder = f'{folder}/{re.sub("[^a-z0-9]+", "-", name)}'
         os.makedirs(self.folder)
@@ -390,6 +390,12 @@ class Machine:
             lit = self.kind.displays - self.kind.dark
             self.see('console', lit)
             if self.kind.displays:
+                said = self.ask(f'lag {self.first()}')
+                self.lag = next(line[4:] for line in said if line.startswith('LAG'))
+                # The kernel tells of what another program writes. It would else be seen only once in a while.
+                typed, written = (int(ms) for ms in re.findall(r'(\d+) ms', self.lag))
+                self.check(written < typed + 250, f'what another program wrote was shown late: {self.lag}')
+                self.ask('text ', 'DONE text')
                 self.use(lit)
                 self.ask('scroll')
                 typed = self.see('scrolled', lit)
@@ -444,7 +450,8 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
             machines = list(pool.map(lambda name: run(name, folder, built), asked.machines or MACHINES))
     for machine in machines:
-        print(f'{"FAILED" if machine.failed else "ok":7}{machine.name}')
+        lag = f': {machine.lag}' if machine.lag else ''
+        print(f'{"FAILED" if machine.failed else "ok":7}{machine.name}{lag}')
         for what in machine.failed:
             print(f'       {what}')
     print(f'in {time.monotonic() - began:.0f} seconds')
