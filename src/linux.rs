@@ -22,12 +22,10 @@ mod uinput;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, Semaphore, watch};
-use tokio::task::JoinSet;
+use tokio::sync::{Semaphore, watch};
 
 use crate::{Capture, Display, Image, Input, NoPicture, NotDone, Point, System};
 use kms::NotRead;
@@ -38,15 +36,18 @@ use uinput::Aim;
 /// kernel.
 const SOON: Duration = Duration::from_millis(4);
 
-/// How long after a display is found changed it is read again, which is as long as most show a picture.
+/// How long after a display is read it is read again at the soonest, which is as long as most show a picture.
 const FRAME: Duration = Duration::from_millis(16);
 
+/// How long that becomes at most, where the kernel keeps telling of changes that none can be seen of.
+const BUSY: Duration = Duration::from_millis(64);
+
 /// How long at most until a display that doesn't change is read again. The kernel tells of each change to the console,
-/// and of none that a program makes that has taken the display over.
+/// but for its cursor's blinking, and of none that a program makes that has taken the display over.
 const STILL_CONSOLE: Duration = Duration::from_millis(500);
 const STILL: Duration = Duration::from_millis(100);
 
-/// How often the displays are looked for, while someone looks at them.
+/// How often the displays are looked for.
 const LOOK: Duration = Duration::from_secs(1);
 
 /// How long a display is found to show nothing before the viewer is shown that. A program that takes it over shows
@@ -59,52 +60,40 @@ pub struct Linux {
     mouse: tokio::sync::Mutex<console::Mouse>,
     /// Or why this computer has no keyboard and pointer for it.
     hands: tokio::sync::Mutex<Result<uinput::Hands, String>>,
-    /// What it does meanwhile, which ends with it.
-    _tasks: JoinSet<()>,
 }
 
 impl Linux {
-    /// This computer, whose displays are looked for in a Tokio task. Where no keyboard can be made for it, as where the
-    /// program isn't root's, its displays are still shown and each input is told as not done, with why.
+    /// This computer. It looks for its displays from now on, in a Tokio task. Where no keyboard can be made for it,
+    /// as where the program isn't root's, its displays are still shown and each input is told as not done, with why.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime that has both time and IO.
     #[must_use]
     pub fn new() -> Self {
+        // Without IO this panics here, and not once a display is opened.
+        drop(console::News::new());
         let screens = Arc::new(Screens::default());
         screens.look();
-        let mut tasks = JoinSet::new();
-        tasks.spawn(watched(screens.clone()));
-        let followed = screens.clone();
-        tasks.spawn(async move {
-            followed.is_told.store(true, Ordering::Relaxed);
-            console::follow(&followed.changed).await;
-            followed.is_told.store(false, Ordering::Relaxed);
+        let looking = Arc::downgrade(&screens);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(LOOK).await;
+                let Some(screens) = looking.upgrade() else {
+                    return;
+                };
+                if tokio::task::spawn_blocking(move || screens.look())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
         });
         Self {
             screens,
             mouse: tokio::sync::Mutex::default(),
             hands: tokio::sync::Mutex::new(uinput::Hands::new()),
-            _tasks: tasks,
-        }
-    }
-}
-
-/// Looks for the displays while someone looks at them, and else lets go of them, so that a card can sleep.
-async fn watched(screens: Arc<Screens>) {
-    loop {
-        if screens.is_watched() {
-            tokio::select! {
-                () = tokio::time::sleep(LOOK) => {}
-                () = screens.asked.notified() => {}
-            }
-        } else {
-            screens.cards.let_go();
-            screens.asked.notified().await;
-        }
-        let looking = screens.clone();
-        if tokio::task::spawn_blocking(move || looking.look())
-            .await
-            .is_err()
-        {
-            return;
         }
     }
 }
@@ -116,12 +105,8 @@ struct Screens {
     displays: watch::Sender<Vec<Display>>,
     /// How the pointer is put on each display that it can be, by the display's name.
     aims: Mutex<HashMap<String, Aim>>,
-    /// Told of what may have changed a display.
-    changed: watch::Sender<()>,
-    /// Whether that is told of each change to the console.
-    is_told: AtomicBool,
-    /// Told as someone starts to look at them.
-    asked: Notify,
+    /// Told of each input, which may change a display.
+    acted: watch::Sender<()>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -129,10 +114,6 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Screens {
-    fn is_watched(&self) -> bool {
-        self.displays.receiver_count() + self.changed.receiver_count() > 0
-    }
-
     /// Finds the displays there are, each once.
     fn look(&self) {
         let (mut found, mut others) = (Vec::new(), Vec::new());
@@ -275,31 +256,26 @@ impl System for Linux {
     type Capture = Reading;
 
     fn displays(&self) -> watch::Receiver<Vec<Display>> {
-        let displays = self.screens.displays.subscribe();
-        self.screens.asked.notify_one();
-        displays
+        self.screens.displays.subscribe()
     }
 
     async fn open(&self, display: &str) -> Result<Reading, NoPicture> {
-        let changed = self.screens.changed.subscribe();
-        // Someone who has asked for the displays has had them looked for.
-        if self.screens.cards.open().is_empty() {
-            let screens = self.screens.clone();
-            blocking(move || screens.look()).await?;
-        }
         Ok(Reading {
             screens: self.screens.clone(),
-            changed,
+            acted: self.screens.acted.subscribe(),
+            news: console::News::new().map(Arc::new),
             display: display.into(),
             last: Last::None,
-            pause: SOON,
+            read: Instant::now(),
+            pause: FRAME,
+            is_told: false,
             nothing_since: None,
         })
     }
 
     async fn act(&self, input: Input) -> Result<(), NotDone> {
         let done = self.do_input(input).await;
-        self.screens.changed.send_replace(());
+        self.screens.acted.send_replace(());
         done
     }
 }
@@ -377,11 +353,14 @@ impl Linux {
 pub struct Reading {
     screens: Arc<Screens>,
     display: Arc<str>,
-    /// Told of what may have changed it.
-    changed: watch::Receiver<()>,
+    acted: watch::Receiver<()>,
+    news: Option<Arc<console::News>>,
     last: Last,
-    /// How long until it is read again, if nothing is told of before.
+    /// When it was last read, and how long after that it is read again if nothing is told of before.
+    read: Instant,
     pause: Duration,
+    /// Whether it is read now because something was told of.
+    is_told: bool,
     /// Since when it has been found to show nothing.
     nothing_since: Option<Instant>,
 }
@@ -389,21 +368,39 @@ pub struct Reading {
 impl Reading {
     /// Waits until it may have changed. The longer it stays the same, the longer it waits.
     async fn pause(&mut self) {
-        tokio::select! {
-            () = tokio::time::sleep(self.pause) => {
-                let is_told = self.screens.is_told.load(Ordering::Relaxed);
-                let longest = if is_told && fbdev::console_is_shown() {
-                    STILL_CONSOLE
-                } else {
-                    STILL
-                };
-                self.pause = (self.pause * 2).min(longest);
+        let told = async {
+            tokio::select! {
+                Ok(()) = self.acted.changed() => {}
+                () = console::changed(self.news.as_deref()) => {}
             }
-            Ok(()) = self.changed.changed(), if self.pause > SOON => {
-                tokio::time::sleep(SOON).await;
-                self.pause = SOON * 2;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(self.pause.saturating_sub(self.read.elapsed())) => {}
+            () = told => {
+                self.is_told = true;
+                if self.read.elapsed() > BUSY {
+                    self.pause = FRAME;
+                }
+                self.pause = self.pause.min(BUSY);
+                let rest = self.pause.saturating_sub(self.read.elapsed());
+                tokio::time::sleep(rest.max(SOON)).await;
             }
         }
+    }
+
+    /// Sets how long it now waits, by whether it was found changed.
+    fn found(&mut self, changed: bool, console: bool) {
+        let tells = console && self.news.is_some();
+        let longest = if tells { STILL_CONSOLE } else { STILL };
+        // A change to the console that isn't told of is its cursor's, which nothing waits for.
+        let is_news = changed && (self.is_told || !tells);
+        self.pause = if is_news {
+            FRAME
+        } else {
+            (self.pause * 2).min(longest)
+        };
+        self.is_told = false;
+        self.read = Instant::now();
     }
 
     /// Whether it has shown nothing for a while.
@@ -434,8 +431,12 @@ impl Capture for Reading {
             }
             again = true;
             let (screens, display) = (self.screens.clone(), self.display.clone());
-            let last = self.last.clone();
+            let (last, news) = (self.last.clone(), self.news.clone());
             let read = blocking(move || {
+                // What changes from here on is told of again.
+                if let Some(news) = news {
+                    news.heard();
+                }
                 let now = screens.read(&display)?;
                 if matches!(last, Last::Shown(last) if *last == now) {
                     return Ok(None);
@@ -443,7 +444,10 @@ impl Capture for Reading {
                 let image = now.image();
                 Ok(Some((Arc::new(now), image)))
             });
-            match read.await? {
+            let read = read.await?;
+            let console = blocking(fbdev::console_is_shown).await?;
+            self.found(matches!(read, Ok(Some(_))), console);
+            match read {
                 Ok(now) => {
                     self.nothing_since = None;
                     if let Some((now, image)) = now {
@@ -454,7 +458,6 @@ impl Capture for Reading {
                             blocking(move || screens.look()).await?;
                         }
                         self.last = Last::Shown(now);
-                        self.pause = FRAME;
                         return Ok(image);
                     }
                 }
@@ -483,7 +486,7 @@ impl Capture for Reading {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 

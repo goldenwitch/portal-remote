@@ -10,7 +10,7 @@ use std::time::Duration;
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, Typed, stock};
 use contracts_behaviors::{ConversationId, Refusal, Session};
 use tokio::sync::{Notify, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 use crate::image::Size;
 use crate::remote::{self, control, displays, input, picture};
@@ -641,13 +641,12 @@ async fn draw<S: Session>(
         };
         match sent {
             picture::Received::Sized(size) => {
+                let is_whole = !is_new && tiles.is_empty();
                 drawing = Image::blank(size.width, size.height);
-                if drawing.is_none() {
+                if !is_whole || drawing.is_none() {
                     return wrong();
                 }
                 is_new = true;
-                tiles.clear();
-                inflating = Inflating::default();
             }
             picture::Received::Tile(remote::Tile { x, y, data }) => {
                 if drawing.is_none() {
@@ -703,7 +702,7 @@ struct Inflating {
     /// Those not given to a thread yet.
     waiting: Vec<Tile>,
     /// Those that are, none where one is not a tile.
-    under_way: VecDeque<JoinHandle<Option<Vec<Tile>>>>,
+    under_way: JoinSet<Option<Vec<Tile>>>,
 }
 
 impl Inflating {
@@ -714,12 +713,12 @@ impl Inflating {
             return Some(());
         }
         let (size, tiles) = (onto.size(), std::mem::take(&mut self.waiting));
-        let inflated = tokio::task::spawn_blocking(move || inflate(size, tiles));
-        self.under_way.push_back(inflated);
-        while self.under_way.front().is_some_and(JoinHandle::is_finished)
-            || self.under_way.len() > processors() * 2
-        {
-            self.draw_first(onto).await?;
+        self.under_way.spawn_blocking(move || inflate(size, tiles));
+        while let Some(inflated) = self.under_way.try_join_next() {
+            draw_all(&inflated.ok()??, onto);
+        }
+        while self.under_way.len() > processors() * 2 {
+            self.draw_next(onto).await?;
         }
         Some(())
     }
@@ -728,15 +727,15 @@ impl Inflating {
     async fn finish(&mut self, onto: &mut Image) -> Option<()> {
         let last = inflate(onto.size(), std::mem::take(&mut self.waiting))?;
         while !self.under_way.is_empty() {
-            self.draw_first(onto).await?;
+            self.draw_next(onto).await?;
         }
         draw_all(&last, onto);
         Some(())
     }
 
-    async fn draw_first(&mut self, onto: &mut Image) -> Option<()> {
-        let tiles = self.under_way.pop_front()?.await.ok()??;
-        draw_all(&tiles, onto);
+    async fn draw_next(&mut self, onto: &mut Image) -> Option<()> {
+        let inflated = self.under_way.join_next().await?;
+        draw_all(&inflated.ok()??, onto);
         Some(())
     }
 }

@@ -394,7 +394,7 @@ class Machine:
                 self.lag = next(line[4:] for line in said if line.startswith('LAG'))
                 # The kernel tells of what another program writes. It would else be seen only once in a while.
                 typed, written = (int(ms) for ms in re.findall(r'(\d+) ms', self.lag))
-                self.check(written < typed + 250, f'what another program wrote was shown late: {self.lag}')
+                self.check(written < typed + 100, f'what another program wrote was shown late: {self.lag}')
                 self.ask('text ', 'DONE text')
                 self.use(lit)
                 self.ask('scroll')

@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{Interest, unix::AsyncFd};
-use tokio::sync::watch;
 
 use crate::{Button, NotDone};
 
@@ -352,26 +351,37 @@ fn wait(process: libc::pid_t, how: libc::c_int) -> bool {
     ended != 0
 }
 
-/// Tells `changed` each time the text console that is shown changes, for as long as the kernel tells of it.
-pub async fn follow(changed: &watch::Sender<()>) {
-    /// How long it waits, so that what a program writes piece by piece is told once.
-    const TOGETHER: Duration = Duration::from_millis(2);
-    // The characters on it. They are news until they are read, and again once one changes.
-    let Ok(console) = File::open("/dev/vcsa") else {
-        return;
-    };
-    // SAFETY: a `File` gives the same descriptor for as long as it is there, and what it is put in keeps it open.
-    #[allow(unsafe_code)]
-    let console = unsafe { AsyncFd::register_with_interest(console, Interest::PRIORITY) };
-    let Ok(console) = console else {
-        return;
-    };
-    while let Ok(mut news) = console.ready(Interest::PRIORITY).await {
-        news.clear_ready();
-        if console.get_ref().read_at(&mut [0; 4], 0).is_err() {
-            return;
-        }
-        changed.send_replace(());
-        tokio::time::sleep(TOGETHER).await;
+/// The kernel's word of each change to the text console that is shown.
+pub struct News(AsyncFd<File>);
+
+impl News {
+    /// None where the kernel doesn't tell, or not this program.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime that has IO.
+    pub fn new() -> Option<Self> {
+        // The characters on it. They are news until they are read, and again once one changes.
+        let console = File::open("/dev/vcsa").ok()?;
+        // SAFETY: a `File` gives the same descriptor for as long as it is there, and what it is put in keeps it open.
+        #[allow(unsafe_code)]
+        let news = unsafe { AsyncFd::register_with_interest(console, Interest::PRIORITY) };
+        Some(Self(news.ok()?))
     }
+
+    /// Has the next change told of. It can wait for the kernel.
+    pub fn heard(&self) {
+        let _ = self.0.get_ref().read_at(&mut [0; 4], 0);
+    }
+}
+
+/// Waits until a change is told of, which is never where there is no word of any.
+pub async fn changed(news: Option<&News>) {
+    if let Some(news) = news
+        && let Ok(mut told) = news.0.ready(Interest::PRIORITY).await
+    {
+        told.clear_ready();
+        return;
+    }
+    std::future::pending().await
 }
