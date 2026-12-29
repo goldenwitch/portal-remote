@@ -7,4 +7,5 @@ mod hostile;
 mod outage;
 mod portals;
 mod sharing;
+mod slow;
 mod support;

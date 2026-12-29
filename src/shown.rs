@@ -556,6 +556,11 @@ impl<Y: System> Hands<Y> {
                 // released again.
                 let pressed = holds.filter(|(_, down)| *down).map(|(held, _)| held);
                 let newly = pressed.filter(|held| holding.held.insert(*held));
+                // So is where, since one cut short may be down there.
+                let before = holding.at.clone();
+                if pressed.is_some() && at.is_some() {
+                    holding.at.clone_from(&at);
+                }
                 let done = tokio::select! {
                     biased;
                     why = stopped(self.standing.clone()) => Err(NotDone::All(why)),
@@ -571,6 +576,7 @@ impl<Y: System> Hands<Y> {
                         if let Some(held) = newly {
                             holding.held.remove(&held);
                         }
+                        holding.at = before;
                     }
                     _ => {}
                 }

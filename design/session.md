@@ -73,9 +73,15 @@ last picture for them.
 
 Users share a control. Several can hold Shift, Control, Alt or Super. The viewer MUST send one of these as pressed when the first user
 presses it, and as released when the last user holding it releases it or leaves. It MUST refuse a user any other key or button that another
-user holds, since pressing it again would do nothing. It sends `Done` when the last user leaves.
+user holds, since pressing it again would do nothing, and a key pressed and released at once that any user holds, since that would release it. It
+sends `Done` once the last user has left and what the users sent is done.
 
-A press that is `Skipped` holds nothing down, for any user. What was down before it still is. The shown side MUST let go of a button wherever
+One user MUST NOT be able to keep another from sending, however much they have sent. So the viewer counts what each user has on its way by
+itself, and refuses that user more than 256 inputs or 65,536 bytes of text of it. It MUST NOT refuse a release. An input still waits for
+those sent before it, whoever sent them.
+
+A press that is `Skipped` holds nothing down, for any user. What was down before it still is. A key or button whose
+release is `Skipped` is still held by the user who sent it, who can release it again. The shown side MUST let go of a button wherever
 the input says it is, even where that is on no display. The viewer MUST NOT tell a user that a press was done before the press that it stands
 on was.
 

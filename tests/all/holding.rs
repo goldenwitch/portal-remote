@@ -203,6 +203,7 @@ async fn asking_again_as_the_connection_goes_ends_with_it() {
     let before = within(viewer.hands()).await.unwrap();
     shared.cut();
     drop(before);
+    idle().await;
     let (hands, ()) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(600), viewer.hands()),
         async {

@@ -82,6 +82,10 @@ is lost, and the user asks for them again.
 A person and a script can use the computer at the same time, each with hands of their own from `viewer.hands()`. What each sends tells it
 whether the computer did it, and if not, why.
 
+A user can have only so much on its way at once, and what they send past that is refused as `Behind`. A script SHOULD wait for one text to
+arrive before it sends the next. For a person it means that the computer has been doing nothing for a while, and the application SHOULD say
+so, since keys left out of what they type make it something else.
+
 ## With a page
 
 A user at a page is reached over the application's own connection, which can break while the session goes on, as when a phone sleeps.

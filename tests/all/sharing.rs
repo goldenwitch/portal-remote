@@ -407,7 +407,7 @@ async fn an_input_that_was_not_done_is_told_with_why_and_others_go_on() {
     let done = ["one", "other"].map(|text| Input::Text(text.to_owned()));
     assert_eq!(computer.done(), done);
     // More of them than wait to be told at once.
-    let nots: Vec<_> = (0..500).map(|_| text("é")).collect();
+    let nots: Vec<_> = (0..200).map(|_| text("é")).collect();
     for not in nots {
         assert!(within(not.arrived()).await.is_err());
     }

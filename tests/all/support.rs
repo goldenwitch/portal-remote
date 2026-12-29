@@ -36,6 +36,15 @@ pub struct Computer {
     pub typing: Mutex<Duration>,
     /// Whether letting go of key 4 panics.
     pub fragile: AtomicBool,
+    /// How long a button's press goes on after the button is down.
+    pub clicking: Mutex<Duration>,
+    /// Whether letting go of key 4 is not done, once.
+    pub sticky: AtomicBool,
+}
+
+thread_local! {
+    /// How long what is written takes to arrive, for sessions started after it is set.
+    pub static LATENCY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 impl Computer {
@@ -50,6 +59,8 @@ impl Computer {
             layout: Mutex::new(None),
             typing: Mutex::default(),
             fragile: AtomicBool::new(false),
+            clicking: Mutex::default(),
+            sticky: AtomicBool::new(false),
         };
         computer.show("main", image(100, 70, 1));
         Arc::new(computer)
@@ -143,7 +154,15 @@ impl System for Computer {
             let typing = *self.typing.lock().unwrap();
             tokio::time::sleep(typing).await;
         }
+        if input == key(4, false) && self.sticky.swap(false, Ordering::SeqCst) {
+            return Err(NotDone::This("stuck".to_owned()));
+        }
+        let click = matches!(input, Input::Button { down: true, .. });
         self.done.lock().unwrap().push(input);
+        let clicking = *self.clicking.lock().unwrap();
+        if click && !clicking.is_zero() {
+            tokio::time::sleep(clicking).await;
+        }
         Ok(())
     }
 
@@ -219,6 +238,10 @@ pub struct Thread {
     inner: <Memory as Session>::Stream,
     up: watch::Receiver<bool>,
     waiting: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    latency: Duration,
+    late: std::collections::VecDeque<(tokio::time::Instant, Vec<u8>)>,
+    ended: bool,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Thread {
@@ -227,6 +250,10 @@ impl Thread {
             inner,
             up,
             waiting: None,
+            latency: LATENCY.get(),
+            late: Default::default(),
+            ended: false,
+            timer: None,
         }
     }
 }
@@ -262,7 +289,42 @@ impl AsyncRead for Thread {
             ready!(waiting.as_mut().poll(cx));
             self.waiting = None;
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        if self.latency.is_zero() {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        let this = &mut *self;
+        while !this.ended {
+            let mut room = [0; 4096];
+            let mut room = ReadBuf::new(&mut room);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut room) {
+                Poll::Ready(read) => {
+                    read?;
+                    this.ended = room.filled().is_empty();
+                    let due = tokio::time::Instant::now() + this.latency;
+                    this.late.push_back((due, room.filled().to_vec()));
+                }
+                Poll::Pending => break,
+            }
+        }
+        let Some((due, bytes)) = this.late.front_mut() else {
+            return if this.ended {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            };
+        };
+        let mut timer = Box::pin(tokio::time::sleep_until(*due));
+        if timer.as_mut().poll(cx).is_pending() {
+            this.timer = Some(timer);
+            return Poll::Pending;
+        }
+        let some = bytes.len().min(buf.remaining());
+        buf.put_slice(&bytes[..some]);
+        bytes.drain(..some);
+        if bytes.is_empty() {
+            this.late.pop_front();
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
