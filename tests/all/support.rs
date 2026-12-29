@@ -16,7 +16,7 @@ use contracts_portal::memory::{self, Memory};
 use contracts_portal::{Ended, Session, Stream};
 use portal::NotStarted;
 use portal_remote::{
-    Capture, Connection, Display, Image, Input, Latest, Layout, Link, NotDone, Picture, Point,
+    Capture, Connection, Display, Image, Input, Latest, Link, NoPicture, NotDone, Picture, Point,
     Sharing, System, Viewer, ViewerInput, remote, shown,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -31,7 +31,8 @@ pub struct Computer {
     pub opened: AtomicUsize,
     /// How many times one has been read.
     pub read: Arc<AtomicUsize>,
-    pub layout: Mutex<Option<Layout>>,
+    /// Why its displays can't be read, if they can't.
+    pub unreadable: Mutex<Option<String>>,
     /// How long typing takes.
     pub typing: Mutex<Duration>,
     /// Whether letting go of key 4 panics.
@@ -54,7 +55,7 @@ impl Computer {
             done: Mutex::default(),
             opened: AtomicUsize::new(0),
             read: Arc::default(),
-            layout: Mutex::new(None),
+            unreadable: Mutex::default(),
             typing: Mutex::default(),
             fragile: AtomicBool::new(false),
             clicking: Mutex::default(),
@@ -124,12 +125,13 @@ impl System for Computer {
         self.displays.subscribe()
     }
 
-    async fn open(&self, display: &str) -> Result<Reading, String> {
+    async fn open(&self, display: &str) -> Result<Reading, NoPicture> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         let screens = self.screens.lock().unwrap();
-        let screen = screens
-            .get(display)
-            .ok_or_else(|| format!("there is no display {display}"))?;
+        let screen = screens.get(display).ok_or(NoPicture::Gone)?;
+        if let Some(why) = &*self.unreadable.lock().unwrap() {
+            return Err(NoPicture::Unreadable(why.clone()));
+        }
         let mut reading = Reading(screen.subscribe(), self.read.clone());
         reading.0.mark_changed();
         Ok(reading)
@@ -159,26 +161,14 @@ impl System for Computer {
         }
         Ok(())
     }
-
-    async fn layout(&self, _display: &str) -> Option<Layout> {
-        self.layout.lock().unwrap().clone()
-    }
-
-    async fn correct(&self, _display: &str, layout: Layout) -> Result<(), String> {
-        if layout.stride < layout.width * 4 {
-            return Err("a row is longer than its stride".to_owned());
-        }
-        *self.layout.lock().unwrap() = Some(layout);
-        Ok(())
-    }
 }
 
 pub struct Reading(watch::Receiver<Image>, Arc<AtomicUsize>);
 
 impl Capture for Reading {
-    async fn next(&mut self) -> Result<Image, String> {
+    async fn next(&mut self) -> Result<Image, NoPicture> {
         let changed = self.0.changed().await;
-        changed.map_err(|_| "the display was unplugged".to_owned())?;
+        changed.map_err(|_| NoPicture::Gone)?;
         self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.borrow_and_update().clone())
     }
@@ -346,7 +336,7 @@ pub struct Shared {
     /// What Portal says of the connection, to the viewer and to the computer shown.
     links: [watch::Sender<(Link, u64)>; 2],
     handle: Memory,
-    pub viewing: remote::viewer::Running<Line, (), (), ViewerInput, (), ()>,
+    pub viewing: remote::viewer::Running<Line, (), (), ViewerInput, ()>,
     pub showing: remote::shown::Running<Line>,
 }
 

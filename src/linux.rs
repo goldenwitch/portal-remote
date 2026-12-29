@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::{Capture, Display, Image, Input, Layout, NotDone, Point, System};
+use crate::{Capture, Display, Image, Input, NoPicture, NotDone, Point, System};
 use kms::NotRead;
 use pixels::Raw;
 use uinput::Aim;
@@ -87,8 +87,6 @@ struct Screens {
     displays: watch::Sender<Vec<Display>>,
     /// How the pointer is put on each display that it can be, by the display's name.
     aims: Mutex<HashMap<String, Aim>>,
-    /// The layouts a person has corrected, by the display's name.
-    corrected: Mutex<HashMap<String, Layout>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -113,7 +111,7 @@ impl Screens {
             hardware.extend(device.hardware().map(Path::to_owned));
             // One of a card's is the card's display again.
             if !device.is_of_a_card() {
-                others.push(device.display(locked(&self.corrected).get(device.name())));
+                others.push(device.display());
             }
         }
         others.extend(without_a_driver(&hardware));
@@ -152,7 +150,7 @@ impl Screens {
                 NotRead::Unreadable { alone: true, .. } if fbdev::console_is_shown() => {
                     let hardware = card.hardware.as_deref();
                     let console = fbdev::devices().into_iter().find(|fb| fb.is_of(hardware));
-                    console.and_then(|fb| fb.read(None).ok()).ok_or(not)
+                    console.and_then(|fb| fb.read().ok()).ok_or(not)
                 }
                 _ => Err(not),
             });
@@ -161,9 +159,9 @@ impl Screens {
             return Err(NotRead::Nothing);
         }
         let device = own_device(display).ok_or(NotRead::Unplugged)?;
-        let corrected = locked(&self.corrected).get(display).cloned();
-        let read = device.read(corrected.as_ref());
-        read.map_err(|why| NotRead::Unreadable { why, alone: true })
+        device
+            .read()
+            .map_err(|why| NotRead::Unreadable { why, alone: true })
     }
 }
 
@@ -213,9 +211,9 @@ fn hidden(card: &Path) -> Display {
 /// Runs what waits for the kernel away from the session's tasks.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
+) -> Result<T, NoPicture> {
     let done = tokio::task::spawn_blocking(work).await;
-    done.map_err(|_| "the display could not be read".to_owned())
+    done.map_err(|_| NoPicture::Unreadable("the display could not be read".to_owned()))
 }
 
 impl Default for Linux {
@@ -231,7 +229,7 @@ impl System for Linux {
         self.screens.displays.subscribe()
     }
 
-    async fn open(&self, display: &str) -> Result<Reading, String> {
+    async fn open(&self, display: &str) -> Result<Reading, NoPicture> {
         Ok(Reading {
             screens: self.screens.clone(),
             display: display.into(),
@@ -291,20 +289,6 @@ impl System for Linux {
             Err(why) => Err(NotDone::This(why.clone())),
         }
     }
-
-    async fn layout(&self, display: &str) -> Option<Layout> {
-        let corrected = locked(&self.screens.corrected).get(display).cloned();
-        corrected.or_else(|| own_device(display)?.layout())
-    }
-
-    async fn correct(&self, display: &str, layout: Layout) -> Result<(), String> {
-        let device = own_device(display).ok_or("this display's layout is certain")?;
-        device.fits(&layout)?;
-        locked(&self.screens.corrected).insert(display.to_owned(), layout);
-        // Its size may have changed, by which the pointer is put on it.
-        let screens = self.screens.clone();
-        blocking(move || screens.look()).await
-    }
 }
 
 impl Linux {
@@ -344,7 +328,7 @@ enum Last {
 }
 
 impl Capture for Reading {
-    async fn next(&mut self) -> Result<Image, String> {
+    async fn next(&mut self) -> Result<Image, NoPicture> {
         let mut again = !matches!(self.last, Last::None);
         loop {
             if again {
@@ -365,7 +349,7 @@ impl Capture for Reading {
                 Ok(now) => {
                     self.nothing = 0;
                     if let Some((now, image)) = now {
-                        let image = image?;
+                        let image = image.map_err(NoPicture::Unreadable)?;
                         if !matches!(&self.last, Last::Shown(last) if last.is_as_large_as(&now)) {
                             // The pointer is put on it by its size, so that has to be known as the picture is.
                             let screens = self.screens.clone();
@@ -380,7 +364,8 @@ impl Capture for Reading {
                     let (width, height) = match &self.last {
                         // There is no picture of it to keep.
                         Last::None if self.nothing >= MOMENT => {
-                            return Err("the computer shows nothing on this display".to_owned());
+                            let why = "the computer shows nothing on this display";
+                            return Err(NoPicture::Unreadable(why.to_owned()));
                         }
                         Last::Shown(last) if self.nothing >= MOMENT => {
                             (last.width as u64, last.height as u64)
@@ -392,10 +377,8 @@ impl Capture for Reading {
                         return Ok(black);
                     }
                 }
-                Err(NotRead::Unplugged) => {
-                    return Err(format!("there is no display {}", self.display));
-                }
-                Err(NotRead::Unreadable { why, .. }) => return Err(why),
+                Err(NotRead::Unplugged) => return Err(NoPicture::Gone),
+                Err(NotRead::Unreadable { why, .. }) => return Err(NoPicture::Unreadable(why)),
             }
         }
     }

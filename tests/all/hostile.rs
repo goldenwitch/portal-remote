@@ -6,7 +6,7 @@ use contracts_behaviors::testing::{sides_as, within};
 use contracts_behaviors::typed::{Answer, Source, stock};
 use contracts_portal::memory::Memory;
 use portal_remote::remote::{self, picture};
-use portal_remote::{Connection, Latest, Viewer, shown};
+use portal_remote::{Connection, Ended, Latest, Viewer, shown};
 
 use crate::support::{Computer, until};
 
@@ -41,7 +41,6 @@ async fn ending<Q: Source<picture::Drawing>>(
         control: honest.control,
         displays: honest.displays,
         input: honest.input,
-        layout: honest.layout,
         picture: picture::Shown::new(picture::ShownSources {
             context: |_| (),
             opening: |_, _| {
@@ -55,7 +54,9 @@ async fn ending<Q: Source<picture::Drawing>>(
     sharing.allow();
     let viewer = joined(one, connection);
     let mut picture = viewer.picture("main");
-    until(&mut picture, |latest| latest.ended.is_some()).await
+    let latest = until(&mut picture, |latest| latest.ended.is_some()).await;
+    assert!(matches!(latest.ended, Some(Ended::Misunderstood(_))));
+    latest
 }
 
 fn joined(side: contracts_behaviors::Contracted<Memory>, connection: Connection) -> Viewer<Memory> {

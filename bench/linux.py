@@ -399,7 +399,7 @@ class Machine:
                 display = self.first()
                 self.ask(f'unplug {display}')
                 ended = self.ask(f'gone {display}', 'ENDED')[-1]
-                self.check(ended.startswith('ENDED Some'), f'unplugged, its picture did not end: {ended}')
+                self.check(ended == 'ENDED Some(Gone)', f'unplugged, its picture did not end: {ended}')
                 self.see('unplugged', self.kind.displays - 1)
             self.ask('stop')
         except Exception as error:

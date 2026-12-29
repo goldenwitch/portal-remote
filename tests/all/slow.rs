@@ -160,7 +160,7 @@ async fn what_is_told_of_inputs_at_random_is_what_was_done() {
         for (input, arrival) in told {
             let result = within(arrival.arrived()).await;
             let unique = matches!(input, Input::Text(_) | Input::Scroll { .. });
-            if unique && !matches!(result, Err(Unarrived::Stopped(_))) {
+            if unique && !matches!(result, Err(Unarrived::NotTaken(_))) {
                 assert_eq!(
                     result.is_ok(),
                     done.contains(&input),
@@ -169,7 +169,7 @@ async fn what_is_told_of_inputs_at_random_is_what_was_done() {
             }
             if !cut {
                 assert!(
-                    !matches!(result, Err(Unarrived::Stopped(_))),
+                    !matches!(result, Err(Unarrived::NotTaken(_))),
                     "{seed} {input:?}"
                 );
             }

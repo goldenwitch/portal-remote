@@ -7,7 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::pixels::{Format, Raw};
-use crate::{Display, Layout};
+use crate::Display;
 
 const CLASS: &str = "/sys/class/graphics";
 
@@ -167,41 +167,27 @@ impl Device {
         drm.is_some_and(|drm| drm.is_dir())
     }
 
-    /// The display it is, of the size it says, or that a person has corrected.
-    pub fn display(&self, corrected: Option<&Layout>) -> Display {
-        let own = (self.shown.width as u64, self.shown.height as u64);
+    /// The display it is.
+    pub fn display(&self) -> Display {
         Display {
             name: self.name.clone(),
             label: "The console".to_owned(),
-            size: Ok(corrected.map_or(own, |layout| (layout.width, layout.height))),
+            size: Ok((self.shown.width as u64, self.shown.height as u64)),
         }
     }
 
-    /// The layout it says it has.
-    pub fn layout(&self) -> Option<Layout> {
-        Some(Layout {
-            width: self.shown.width as u64,
-            height: self.shown.height as u64,
-            stride: self.stride as u64,
-            format: self.shown.format()?.name().to_owned(),
-        })
-    }
-
-    /// What `layout` reads of it, with no bytes yet, and how many bytes that takes from what it shows now.
-    pub fn fits(&self, layout: &Layout) -> Result<(Raw, usize), String> {
-        let format = Format::named(&layout.format)
-            .ok_or_else(|| format!("{} is not a format this computer reads", layout.format))?;
-        let size = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
-        let (width, height, stride) =
-            (size(layout.width), size(layout.height), size(layout.stride));
+    /// What is read of it, with no bytes yet, and how many there are to read.
+    fn to_read(&self) -> Result<(Raw, usize), String> {
+        let (width, height, stride) = (self.shown.width, self.shown.height, self.stride);
+        let format = self
+            .shown
+            .format()
+            .ok_or("the display's format isn't known")?;
         let length = Raw::length(width, height, stride, format)
             .ok_or("a row is longer than its stride, or there are none")?;
         let holds = self.stride.saturating_mul(self.shown.rows);
-        let holds = holds.saturating_sub(self.first(self.shown));
-        if length > holds {
-            return Err(format!(
-                "the display holds {holds} bytes, fewer than the {length} of this layout"
-            ));
+        if length > holds.saturating_sub(self.first(self.shown)) {
+            return Err("the display shows more than its memory holds".to_owned());
         }
         let raw = Raw {
             width,
@@ -218,13 +204,9 @@ impl Device {
         shown.top * self.stride + shown.left * shown.bits / 8
     }
 
-    /// What it shows, read as `corrected` says, or else as it says itself.
-    pub fn read(&self, corrected: Option<&Layout>) -> Result<Raw, String> {
-        let own = self.layout();
-        let layout = corrected
-            .or(own.as_ref())
-            .ok_or("the display's format isn't known")?;
-        let (mut raw, length) = self.fits(layout)?;
+    /// What it shows.
+    pub fn read(&self) -> Result<Raw, String> {
+        let (mut raw, length) = self.to_read()?;
         let failed = |error: std::io::Error| format!("the display can't be read: {error}");
         let device = File::open(Path::new("/dev").join(&self.name)).map_err(failed)?;
         // The console scrolls some devices by moving where what they show starts.
@@ -264,28 +246,20 @@ mod tests {
     #[test]
     fn a_device_is_as_large_as_what_it_shows() {
         let device = device();
-        assert_eq!(device.display(None).size, Ok((1024, 768)));
+        assert_eq!(device.display().size, Ok((1024, 768)));
         assert_eq!(device.first(device.shown), 100 * 4096);
-        let own = device.layout().expect("a layout");
-        assert_eq!(own.format, "xrgb8888");
-        assert!(device.fits(&own).is_ok());
-        // What is left of its memory below where it is scrolled to.
-        let rest = |height| Layout {
-            height,
-            ..own.clone()
+        let (raw, length) = device.to_read().expect("it can be read");
+        assert_eq!((raw.format, length), (Format::Xrgb8888, 768 * 4096));
+        // It can be scrolled as far as its memory goes.
+        let scrolled = |top| Device {
+            shown: Shown {
+                top,
+                ..device.shown
+            },
+            ..self::device()
         };
-        assert!(device.fits(&rest(1436)).is_ok());
-        assert!(device.fits(&rest(1437)).is_err());
-    }
-
-    #[test]
-    fn a_corrected_device_is_as_large_as_its_layout() {
-        let device = device();
-        let corrected = Layout {
-            width: 512,
-            ..device.layout().expect("a layout")
-        };
-        assert_eq!(device.display(Some(&corrected)).size, Ok((512, 768)));
+        assert!(scrolled(768).to_read().is_ok());
+        assert!(scrolled(769).to_read().is_err());
     }
 
     #[test]

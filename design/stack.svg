@@ -40,7 +40,7 @@
 <rect x="20" y="392" width="942" height="96" rx="8" class="row rem"/>
 <text x="34" y="416" class="n" text-anchor="start">Portal Remote</text>
 <text x="34" y="444" class="b" text-anchor="start">Viewer</text>
-<text x="500.0" y="445" class="b" text-anchor="middle">displays · picture · control · input · layout</text>
+<text x="500.0" y="445" class="b" text-anchor="middle">displays · picture · control · input</text>
 <text x="944" y="444" class="b" text-anchor="end">Shown side</text>
 <path d="M288 472H712" class="a" marker-start="url(#m)" marker-end="url(#m)"/>
 <text x="985" y="434" class="s" text-anchor="start">Held keys are released, and the</text>

@@ -29,9 +29,9 @@ pub use image::Image;
 use input::Held;
 pub use input::{Button, Input, Point};
 pub use shown::{Sharing, ShownBindings, shown};
-pub use system::{Capture, Display, Layout, NotDone, System};
+pub use system::{Capture, Display, NoPicture, NotDone, System};
 pub use viewer::{
-    Arrival, Displays, Latest, NotSent, NotTaken, Picture, Presence, Unarrived, Viewer,
+    Arrival, Displays, Ended, Latest, NotSent, NotTaken, Picture, Presence, Unarrived, Viewer,
     ViewerBindings, ViewerInput, ViewerKinds,
 };
 

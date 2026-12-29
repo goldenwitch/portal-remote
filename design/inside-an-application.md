@@ -9,7 +9,7 @@ session: one computer that is shown, and one that views it. [The vocabulary](voc
 | Connecting | finds the other computer, starts each session and ends it | runs over the session it is given |
 | Letting someone in | asks the person there, shows that someone is in, and stops them | sends pictures and does inputs only between being told to start and to stop |
 | The screen | draws each picture on its page, and passes on what the person there does | keeps the pictures up to date, and does the inputs on the computer shown |
-| Failures | words what the person reads | gives what went wrong as a value |
+| Failures | words what the person reads | gives what went wrong as a kind, with a sentence of detail where the computer gave one |
 | The computer shown | carries the drivers its displays and input need | reads the displays and does the inputs, through a [`System`](../src/system.rs) the application gives it |
 
 ## Include the contract
