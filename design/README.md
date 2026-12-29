@@ -86,6 +86,6 @@ open. I'd rather not write that part myself.
 - The screens sit among my own things, where I put them. What is around them can be used with a keyboard
   alone and with a screen reader.
 - When something goes wrong, I can tell my users what, in my own words.
-- A script can get a picture of a display, and type and click on it, while a person is using it too.
+- A script can get a picture of a display, and type and click on it.
 - I can find out how long typing and clicking take to show, how far behind a changing picture is, and how
   long a still one takes to be exact, measured alike in each release.

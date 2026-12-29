@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1196" role="img" aria-label="What carries what, from the page to the network">
+<!-- SPDX-License-Identifier: BUSL-1.1 -->
+<defs><marker id="m" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#5b6472"/></marker></defs>
+<style>text{font-family:system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1c2430}
+.h{font-size:24px;font-weight:650}.c{font-size:13px;font-weight:600;fill:#5b6472}.n{font-size:15px;font-weight:650}.b{font-size:15px}.s{font-size:14px;fill:#3c4656}.g{font-size:13.5px;fill:#5b6472}.k{font-size:14px;font-weight:600;fill:#7a3a00}
+.row{fill:#f3f5f8;stroke:#c5ccd6}.rem{fill:#dfeafb;stroke:#6f9ad6}.dash{fill:#fff;stroke-dasharray:5 4}.hot{fill:#ffe9cf;stroke:#e0a256}
+.a{stroke:#5b6472;stroke-width:1.3;fill:none}.v{stroke:#5b6472;stroke-width:1.6;fill:none}</style>
+<rect width="1440" height="1196" fill="#fff"/>
+<text x="30" y="40" class="h" text-anchor="start">What carries what</text>
+<text x="30" y="64" class="s" text-anchor="start">Each layer is carried by the one below it. A session can use one link after another, and a viewer one session after another.</text>
+<text x="30" y="96" class="c" text-anchor="start">This computer</text>
+<text x="280" y="96" class="c" text-anchor="start">What passes between them</text>
+<text x="740" y="96" class="c" text-anchor="start">The other computer</text>
+<text x="985" y="96" class="c" text-anchor="start">When the connection is lost</text>
+<text x="1260" y="96" class="c" text-anchor="start">Clock that notices</text>
+<rect x="20" y="112" width="942" height="96" rx="8" class="row ends"/>
+<text x="34" y="136" class="n" text-anchor="start">People and hardware</text>
+<text x="34" y="164" class="b" text-anchor="start">A page or a script</text>
+<text x="500.0" y="165" class="b" text-anchor="middle">What is seen, and what is done</text>
+<text x="944" y="164" class="b" text-anchor="end">Displays, keyboard, pointer</text>
+<text x="985" y="154" class="s" text-anchor="start">The page’s own connection can</text>
+<text x="985" y="172" class="s" text-anchor="start">break while the session goes on</text>
+<text x="1260" y="162" class="s" text-anchor="start">the application’s</text>
+<path d="M90 211V248" class="v" marker-end="url(#m)"/>
+<text x="104" y="235" class="g" text-anchor="start">WebSocket on this computer</text>
+<path d="M730 211V248" class="v" marker-end="url(#m)"/>
+<text x="744" y="235" class="g" text-anchor="start">a System, which Portal Remote is given</text>
+<rect x="20" y="252" width="942" height="96" rx="8" class="row app"/>
+<text x="34" y="276" class="n" text-anchor="start">Application, such as Portal Rescue</text>
+<text x="34" y="304" class="b" text-anchor="start">The desk</text>
+<text x="500.0" y="296" class="b" text-anchor="middle">Its own contract, with Portal Remote’s included:</text>
+<text x="500.0" y="314" class="b" text-anchor="middle">disks, commands, files, and remote.*</text>
+<text x="944" y="304" class="b" text-anchor="end">The machine</text>
+<path d="M288 332H712" class="a" marker-start="url(#m)" marker-end="url(#m)"/>
+<text x="985" y="294" class="s" text-anchor="start">A new session has to be started,</text>
+<text x="985" y="312" class="s" text-anchor="start">such as after a restart</text>
+<text x="1260" y="302" class="s" text-anchor="start">none for this</text>
+<path d="M310 351V388" class="v" marker-end="url(#m)"/>
+<text x="324" y="375" class="g" text-anchor="start">Portal Remote’s kinds are some of the application’s kinds</text>
+<rect x="20" y="392" width="942" height="96" rx="8" class="row rem"/>
+<text x="34" y="416" class="n" text-anchor="start">Portal Remote</text>
+<text x="34" y="444" class="b" text-anchor="start">Viewer</text>
+<text x="500.0" y="445" class="b" text-anchor="middle">displays · picture · control · input · layout</text>
+<text x="944" y="444" class="b" text-anchor="end">Shown side</text>
+<path d="M288 472H712" class="a" marker-start="url(#m)" marker-end="url(#m)"/>
+<text x="985" y="434" class="s" text-anchor="start">Held keys are released, and the</text>
+<text x="985" y="452" class="s" text-anchor="start">picture is out of date</text>
+<text x="1260" y="442" class="s" text-anchor="start">none: Portal says so</text>
+<path d="M310 491V528" class="v" marker-end="url(#m)"/>
+<text x="324" y="515" class="g" text-anchor="start">a picture, a control or an input is one conversation</text>
+<rect x="20" y="532" width="942" height="96" rx="8" class="row con"/>
+<text x="34" y="556" class="n" text-anchor="start">Portal Contracts</text>
+<text x="34" y="584" class="b" text-anchor="start">One side of the contract</text>
+<text x="500.0" y="576" class="b" text-anchor="middle">Conversations: typed messages in turn,</text>
+<text x="500.0" y="594" class="b" text-anchor="middle">credit, cancelling, and one end each</text>
+<text x="944" y="584" class="b" text-anchor="end">The other side</text>
+<path d="M288 612H712" class="a" marker-start="url(#m)" marker-end="url(#m)"/>
+<text x="985" y="574" class="s" text-anchor="start">Nothing, until the session ends.</text>
+<text x="985" y="592" class="s" text-anchor="start">Then each conversation is lost</text>
+<text x="1260" y="582" class="s" text-anchor="start">none</text>
+<path d="M310 631V668" class="v" marker-end="url(#m)"/>
+<text x="324" y="655" class="g" text-anchor="start">one conversation is one stream</text>
+<rect x="20" y="672" width="942" height="96" rx="8" class="row ses"/>
+<text x="34" y="696" class="n" text-anchor="start">Portal session</text>
+<text x="34" y="724" class="b" text-anchor="start">Portal</text>
+<text x="500.0" y="716" class="b" text-anchor="middle">Streams: bytes in order, kept until</text>
+<text x="500.0" y="734" class="b" text-anchor="middle">acknowledged, sent again on the next link</text>
+<text x="944" y="724" class="b" text-anchor="end">Portal</text>
+<path d="M288 752H712" class="a" marker-start="url(#m)" marker-end="url(#m)"/>
+<text x="985" y="714" class="s" text-anchor="start">Rejoining: streams pause, then go on.</text>
+<text x="985" y="732" class="s" text-anchor="start">Past the budget, the session ends</text>
+<rect x="1252" y="702" width="168" height="30" rx="8" class="hot"/>
+<text x="1260" y="722" class="k" text-anchor="start">rejoin_budget_seconds</text>
+<path d="M310 771V808" class="v" marker-end="url(#m)"/>
+<text x="324" y="795" class="g" text-anchor="start">one stream is one HTTP/3 request on each link</text>
+<rect x="20" y="812" width="942" height="96" rx="8" class="row lnk"/>
+<text x="34" y="836" class="n" text-anchor="start">Portal link</text>
+<text x="34" y="864" class="b" text-anchor="start">QUIC, either end</text>
+<text x="500.0" y="856" class="b" text-anchor="middle">HTTP/3 over QUIC with TLS 1.3,</text>
+<text x="500.0" y="874" class="b" text-anchor="middle">straight from one computer to the other</text>
+<text x="944" y="864" class="b" text-anchor="end">QUIC, either end</text>
+<path d="M288 892H712" class="a" marker-start="url(#m)" marker-end="url(#m)"/>
+<text x="985" y="854" class="s" text-anchor="start">It closes once nothing has</text>
+<text x="985" y="872" class="s" text-anchor="start">arrived for the idle timeout</text>
+<rect x="1252" y="842" width="168" height="30" rx="8" class="hot"/>
+<text x="1260" y="862" class="k" text-anchor="start">idle_timeout_seconds</text>
+<path d="M310 911V948" class="v" marker-end="url(#m)"/>
+<text x="324" y="935" class="g" text-anchor="start">QUIC packets in UDP</text>
+<rect x="20" y="952" width="942" height="96" rx="8" class="row udp"/>
+<text x="34" y="976" class="n" text-anchor="start">Network</text>
+<text x="34" y="1004" class="b" text-anchor="start">UDP socket</text>
+<text x="500.0" y="1005" class="b" text-anchor="middle">Packets</text>
+<text x="944" y="1004" class="b" text-anchor="end">UDP socket</text>
+<path d="M288 1032H712" class="a" marker-start="url(#m)" marker-end="url(#m)"/>
+<text x="985" y="994" class="s" text-anchor="start">Packets go missing,</text>
+<text x="985" y="1012" class="s" text-anchor="start">and no one is told</text>
+<text x="1260" y="1002" class="s" text-anchor="start">none</text>
+<rect x="20" y="1084" width="942" height="82" rx="8" class="row dash"/>
+<text x="34" y="1110" class="n" text-anchor="start">Dropspots</text>
+<text x="34" y="1134" class="b" text-anchor="start">Used only to find each other. One computer leaves its address there, sealed, and the other reads it and</text>
+<text x="34" y="1152" class="b" text-anchor="start">knocks at that address. None of the session passes through them.</text>
+<text x="985" y="1120" class="s" text-anchor="start">Read and written again to find</text>
+<text x="985" y="1138" class="s" text-anchor="start">the other after a link is lost</text>
+</svg>
