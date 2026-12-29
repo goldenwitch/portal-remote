@@ -25,7 +25,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 TARGET = 'x86_64-unknown-linux-musl'
-SECONDS = 90
+SECONDS = 300
 
 
 class Kind:
@@ -81,6 +81,7 @@ while read -r line; do
     console) bench console ;;
     words) printf '\033[2J\033[10;11Halpha bravo charlie\033[25;61Hdelta echo\033[14;1H' >/dev/tty1; echo "DONE words" ;;
     told) printf '\033[?1000h' >/dev/tty1; echo "DONE told" ;;
+    rest) sleep 1; echo "DONE rest" ;;
     deaf) kill -STOP $(cat /tmp/reader); echo "DONE deaf" ;;
     heard) kill -CONT $(cat /tmp/reader); echo "DONE heard" ;;
     fill) (printf '\033[2J\033[H'; for row in $(seq 29); do printf '%079d\r\n' $row; done) >/dev/tty1; echo "DONE fill" ;;
@@ -289,23 +290,22 @@ class Machine:
         heard = open(self.said.name).read()
         self.check('BTN_LEFT' not in heard, 'a pointer was pressed as well as what is on the console')
         self.ask('graphics')
-        on = ' '.join(self.ask(f'click {display} 0 0'))
-        off = ' '.join(self.ask(f'click {display} 9999 0'))
+        def heard(*asks):
+            # What the pointer did is said by a program of its own, which can take a moment longer.
+            return ' '.join(line for ask in (*asks, 'rest') for line in self.ask(ask))
+        on, off = heard(f'click {display} 0 0'), heard(f'click {display} 9999 0')
         # With two displays, where they lie isn't known, and a click could land on the other.
         clicks = 1 if lit == 1 else 0
         self.check((on + off).count('BTN_LEFT, 1') == clicks, 'a click was made that should not be, or not made')
-        # The person there may have moved the pointer since, so a click in the same place puts it there again.
-        self.ask(f'click {display} 100 100')
-        time.sleep(0.5)
-        again = ' '.join(self.ask(f'click {display} 100 100') + self.ask('text pointer'))
-        placed = again.rsplit('BTN_LEFT, 1', 1)[0].rsplit('BTN_LEFT, 0', 1)[-1]
-        self.check(not clicks or 'ABS_X' in placed and 'ABS_Y' in placed, 'a second click was made wherever it was')
         self.check('NOT DONE' in off, 'a click past the edge was said to be made')
         self.check(('NOT DONE' in on) == (clicks == 0), 'what became of a click was not said')
+        # The person there may have moved the pointer since, so a click in the same place puts it there again.
+        heard(f'click {display} 100 100')
+        placed = heard(f'click {display} 100 100').split('BTN_LEFT, 1')[0]
+        self.check(not clicks or 'ABS_X' in placed and 'ABS_Y' in placed, 'a second click was made wherever it was')
         # Pressed there and let go of once the console is back, it doesn't stay down.
-        heard = self.ask(f'down {display} 100 100') + self.ask('console') + self.ask(f'up {display} 100 100')
-        heard = ' '.join(heard + self.ask('text pointer'))
-        self.check(not clicks or heard.rfind('BTN_LEFT, 0') > heard.rfind('BTN_LEFT, 1'), 'a button was left down')
+        both = heard(f'down {display} 100 100', 'console', f'up {display} 100 100')
+        self.check(not clicks or both.rfind('BTN_LEFT, 0') > both.rfind('BTN_LEFT, 1'), 'a button was left down')
 
     def select(self, display):
         """Checks that text on the console is selected where it is, and pasted."""

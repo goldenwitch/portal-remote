@@ -86,4 +86,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: machines
-          path: machines
+          path: |
+            machines
+            !machines/*/qmp
