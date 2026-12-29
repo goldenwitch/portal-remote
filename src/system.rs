@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BUSL-1.1
-//! What the shown side needs of the computer it runs on. `design/systems.md` says what each kind of
-//! computer has to do for it.
+//! What the shown side needs of the computer it runs on.
 
 use std::future::{Future, ready};
 
@@ -48,19 +47,21 @@ pub trait System: Send + Sync + 'static {
     fn open(&self, display: &str) -> impl Future<Output = Result<Self::Capture, String>> + Send;
 
     /// Does `input` here. What this computer has no way to do, such as press a key it does not have,
-    /// does nothing.
+    /// does nothing. Neither does one at a place that is not on a display. What it returns is dropped when
+    /// the viewer is stopped, which cuts the input short, such as long text part-way.
     ///
     /// # Errors
     ///
     /// Why nothing can be done here any more, for a person to read.
     fn act(&self, input: Input) -> impl Future<Output = Result<(), String>> + Send;
 
-    /// How a display is read, or none where that is certain.
+    /// How a display is read, or none where the computer did not have to work that out.
     fn layout(&self, _display: &str) -> impl Future<Output = Option<Layout>> + Send {
         ready(None)
     }
 
-    /// Reads a display as `layout` says from now on, the ones being read included.
+    /// Reads a display as `layout` says from now on, the ones being read included. A layout that reads
+    /// past the display's memory is refused.
     ///
     /// # Errors
     ///

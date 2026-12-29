@@ -1,25 +1,22 @@
 <!-- SPDX-License-Identifier: BUSL-1.1 -->
 # Vocabulary
 
-The words these documents use in a special sense. *Session*, *community* and *minting* are as in
-[Portal's vocabulary](https://github.com/goldenwitch/portal/blob/main/spec/vocabulary.md), and *contract*,
-*side*, *kind*, *conversation*, *cancel*, *credit* and *precedence* as in
-[Portal Contracts'](https://github.com/goldenwitch/portal-contracts/blob/main/spec/vocabulary.md). MUST has the
-meaning they give it.
+*Session* and *community* are as in
+[Portal's vocabulary](https://github.com/goldenwitch/portal/blob/main/spec/vocabulary.md). *Contract*, *side*, *kind*,
+*conversation*, *cancel*, *precedence*, and the key words MUST, SHOULD and MAY are as in
+[Portal Contracts'](https://github.com/goldenwitch/portal-contracts/blob/main/spec/vocabulary.md).
 
-- **Application**: the program that uses Portal Remote. It has a part on each of the two computers.
-- **Shown side**: the part of Portal Remote on the computer whose screen it is, and the `shown` side of
-  `remote.contract`.
-- **Viewer**: the part on the other computer, and the `viewer` side. It means the program, and not the person.
-- **User** of a viewer: a person at a page, or a script. One viewer can have several.
-- **Display**: one of the shown computer's screens, known by its **name**.
-- **Picture**: a display's pixels, as the viewer has them. It is **current** while the shown side is sending it
-  and can be reached, and otherwise **out of date**.
-- **System**: what the shown side needs of the computer it runs on: its displays, their pictures, and a way to
-  press its keys. Portal Contracts uses *source* for something else.
-- **Input**: one thing done with a keyboard or a pointer.
-- **Hands**: one user's hold on the computer's keyboard and pointer.
-- **Control**: the conversation in which the shown side says it is taking inputs, and which of them it has taken.
-  Every user's hands share one.
-- **Let in**: allowed, by the application on the shown side, to see and use the computer.
-- **Quiet**: with nothing heard from the other side for two seconds.
+- **Application**: the program that uses Portal Remote, with a part on each of the two computers.
+- **Shown side**: the part of Portal Remote on the computer whose screen is seen. It holds the `shown` side of
+  [`remote.contract`](../remote.contract).
+- **Viewer**: the part of Portal Remote on the other computer. It holds the `viewer` side.
+- **User**: a person or a script that sees and uses the computer through a viewer. A viewer can have several.
+- **System**: the code through which the shown side reads its computer's displays and does inputs on it.
+- **Display**: one of the computer's screens, known by its **name**.
+- **Picture**: a display's pixels, as the viewer has them.
+- **Input**: a key or button pressed or released, text typed, the pointer moved, or the wheel turned.
+- **Control**: the `control` conversation, and the inputs with its number. The viewer has one at a time, which its users
+  share.
+- **Hands**: one user's part in a control, with the keys and buttons that user holds down.
+- **Let in**: allowed by the shown side's application to see and use the computer.
+- **Outage**: two seconds in which a side hears nothing in `alive`, and the time after that until it does.

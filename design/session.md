@@ -1,83 +1,82 @@
 <!-- SPDX-License-Identifier: BUSL-1.1 -->
-# The rules of a session
+# What each side does in a session
 
-What each side does over [`remote.contract`](../remote.contract), which says who may send what, and when.
-[The vocabulary](vocabulary.md) defines the words. Each rule names the journeys' outcome it is there for, and
-[the tests](../tests/all) hold the code to it.
+A viewer sees another computer's displays and uses its keyboard and pointer. The shown side runs on that computer. The two
+talk over one Portal session, in the conversations of [`remote.contract`](../remote.contract), whose comments say what each
+message carries. This says when each side sends them, and what it does about the ones it receives.
 
-## Hearing from each other
+The viewer opens every conversation. As it takes up a session it opens `alive` and `displays`. It opens a `picture` for each
+display its users look at, and `control` and then `input` when one of them wants to use the computer.
+[The vocabulary](vocabulary.md) defines the words.
 
-Portal finds a lost peer again by itself, and says it is gone only once that fails, which can take a minute or more.
-People need to know sooner.
+## Letting the viewer in
 
-- While it has joined a session, the viewer MUST keep an `alive` conversation open, and send `Here` half a second after
-  each answer. The shown side MUST answer each `Here` at once.
-- A side that has heard nothing of the other in `alive` for two seconds MUST treat it as quiet. The viewer counts from
-  its last answer, and the shown side from the last `Here`.
+The shown side's application decides, for each session, whether the viewer is let in.
 
-Each `Here` waits for the answer to the one before, so an outage leaves at most one on its way, and none arrive in a
-burst after it. This runs whether or not a display is shown, so a script that only types keeps its keys. A round trip
-longer than a second and a half looks like an outage. Both times are a first guess.
+- Until it decides, the shown side MUST leave `Look`, `Show`, `Control`, `Ask` and `Correct` unanswered. It answers `Here`.
+- If it refuses, the shown side MUST answer `Look` with `Gone` and each of the others with `Refused`, with the application's
+  reason.
+- When it stops a viewer it had let in, the shown side MUST:
+  - do no more inputs, cut short the one being done, and release each key and button that is held down, whether or not the connection works
+  - read no more displays
+  - end `displays` and each `picture` with `Gone`, and `control` with `Stopped`, with the application's reason
 
-## Being let in
+After refusing or stopping a viewer, the application can't let it in again in that session.
 
-- The shown side MUST NOT tell the displays, read a picture, or do an input until its application allows it. What the
-  viewer asks for before then waits for the answer.
-- Once its application stops the sharing, the shown side MUST read no more pictures and do no more inputs, and MUST
-  release each key and button held down, without waiting for the viewer or the connection. It MUST tell the viewer why.
-- A stop lasts for the rest of the session.
+## Noticing an outage
 
-*For:* after they stopped me, I could no longer see or use their computer.
+Portal reconnects a session by itself, and reports it ended only after its community's `rejoin_budget_seconds`. A person needs
+to know sooner.
+
+- The viewer MUST send `Here` in `alive`, and again half a second after each answer.
+- The shown side MUST answer each `Here` with `Heard`, or with `Leaving` once its application is ending the session.
+- For the viewer, an outage starts when a `Here` has had no `Heard` for two seconds, and ends at the next `Heard`.
+- For the shown side, it starts two seconds after the last `Here`, or after it sent `Taking` if that was later.
+
+Each `Here` waits for the answer to the last, so at most one is delayed by an outage. A round trip of a second and a half or
+more is taken for an outage.
 
 ## Pictures
 
-- The shown side reads a display when the viewer has room for more of its picture, so a slow connection gets fewer
-  pictures, and not older ones.
-- At `Drawn`, the viewer's picture MUST be exactly what was read. Only the tiles that changed are sent.
-- The viewer MUST NOT give out part of a picture.
-- A picture is current while its conversation is open and the shown side is not quiet. The viewer MUST say when it is not,
-  and keeps the last one.
-- A size of more than 67,108,864 pixels, or a tile that isn't one of the picture's, ends the conversation.
+- After `Sized`, the shown side MUST send every tile, and then `Drawn`. After that it sends the tiles that differ from the last
+  reading, then `Drawn`, each time the display changes.
+- It MUST read the display when it can send more of the picture, and not before. A slow connection then gets fewer pictures,
+  each of them recent.
+- The viewer MUST give its users only whole pictures, as they are at a `Drawn`.
+- The viewer MUST cancel a `picture` whose `Sized` is empty or more than 67,108,864 pixels, or whose `Tile` isn't one of that
+  picture's tiles.
 
-*For:* once the display stopped changing, my picture of it was exact; and I could tell when the picture I was looking at
-was out of date.
+A picture is **current** while its users can take it for what the display shows. Older pictures can still be arriving after an
+outage, so its end isn't enough to tell:
+
+- The viewer MUST count its outages in the session, and send the count in each `Here`.
+- When the count rises, the shown side MUST send `Caught` with it in each open `picture`. In a `picture` it opens once the count isn't
+  0, it MUST send `Caught` with the count too.
+- The viewer MUST tell its users that a picture is out of date before its first `Drawn`, once its conversation has ended, and from
+  the start of an outage until a `Caught` with the present count. It keeps the last picture for them.
 
 ## Inputs
 
-- The viewer asks for `control`, and once the shown side is `Taking`, sends its inputs in an `input` with the same number.
-- The shown side does them in order, and says how many it has done. That is how the viewer knows that one arrived.
-- When the viewer is quiet, or the control ends for any other reason, the shown side MUST release each key and button held
-  down, and MUST NOT do any input of that control that arrives later. It then says `Stopped`, with why.
-- While the shown side is quiet, the viewer MUST refuse inputs, other than letting go of a key or button.
-- Users share a control. A key or button goes down with the first to press it, and comes up once none hold it.
+- The viewer opens `control` with a number it hasn't used in the session, and after `Taking` opens `input` with the same number.
+- The shown side MUST do that `input`'s messages in order, each once the one before it is done, and MUST send `Took` as it does
+  them. That is how the viewer knows an input arrived. `Took` MAY count several at once.
+- The shown side ends a control when its application stops the viewer, at an outage, when its system can do no more inputs, and
+  when `control` or `input` ends. It MUST then release each key and button held down, do none of that `input`'s later messages,
+  and send `Stopped` if `control` is still open.
+- During an outage, the viewer MUST refuse its users' inputs, except for releasing a key or button.
 
-**Why late inputs are dropped.** Portal keeps what was sent during an outage, and delivers it when the connection returns.
-That is right for a file, and wrong for a click, which was made on a picture that is no longer there. So an outage of two
-seconds or more ends the control, and the viewer is told which inputs were not confirmed. A shorter one loses nothing.
+The connection delivers inputs sent just before an outage once it is over. They were meant for a picture that is no longer there,
+so they aren't done, and the viewer tells the users that sent them. A mouse button held at an outage is released where the pointer
+last was.
 
-The shown side ignores them, and does not cancel the `input`, since Portal Contracts gives the side that takes a
-conversation no way to cancel it while the other side is the one to send.
-
-*For:* a key or button I was holding as the connection dropped didn't stay pressed; and I could tell whether what I typed
-had arrived.
+Users share a control. The viewer MUST send a key or button as pressed when the first user presses it, and as released when the last
+user holding it releases it or leaves. It sends `Done` when the last user leaves.
 
 ## Ending
 
-Portal Remote's conversations stay open until someone ends them, and a session can't finish while a conversation is open.
-Nothing tells a library that its application is closing the session, so the application says so first.
+A session can't finish while a conversation is open, and Portal Contracts doesn't tell Portal Remote that the application is closing
+it. Each application therefore tells its own side first. One of the two is enough:
 
-- When its application leaves, a viewer MUST cancel each of its conversations.
-- When its application leaves, the shown side MUST end each of its own, and answer the next `Here` with `Leaving`. The
-  viewer MUST then end the rest.
-
-Either one is enough for both sides.
-
-## Not settled
-
-- **Being let in again** in the same session, after a stop. The viewer would need to be told that it can ask.
-- **A picture just after an outage.** The first answer in `alive` can arrive before what was already on its way of the
-  picture, which is then called current for a moment while it is older.
-- **A drag cut off by an outage** lets go of the button wherever the pointer was, which can drop something there. Holding on
-  would leave it pressed, which is worse.
-- **Pictures on a slow connection.** Every one is exact, which is costly for video. Sending a rougher one first, and the
-  exact one once the display is still, would change `remote.contract`.
+- **The viewer** MUST cancel its conversations.
+- **The shown side** MUST do as when it stops the viewer, and answer the next `Here` with `Leaving`. The viewer MUST then cancel
+  the conversations still open.

@@ -106,3 +106,30 @@ async fn a_picture_goes_on_in_the_next_session() {
     until(&mut picture, |latest| is(latest, &image(100, 70, 3))).await;
     assert!(within(viewer.hands()).await.is_ok());
 }
+
+/// The image may be one the display showed before the outage, and is then not called current.
+#[tokio::test(start_paused = true)]
+async fn a_picture_that_is_still_catching_up_after_an_outage_is_not_current() {
+    let (viewer, computer, shared) = let_in().await;
+    let mut picture = viewer.picture("main");
+    until(&mut picture, |latest| latest.current).await;
+    // Pictures pile up on the way, and the display then changes once more.
+    shared.up.send_replace(false);
+    for seed in 2..10 {
+        computer.show("main", image(300, 200, seed));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let last = image(300, 200, 9);
+    shared.up.send_replace(true);
+    let mut older = 0;
+    loop {
+        let latest = picture.latest();
+        if latest.current {
+            assert!(is(&latest, &last), "an old picture was called current");
+            break;
+        }
+        older += usize::from(latest.image.as_deref() != Some(&last));
+        assert!(within(picture.changed()).await);
+    }
+    assert!(older > 1, "the older pictures were seen, as out of date");
+}

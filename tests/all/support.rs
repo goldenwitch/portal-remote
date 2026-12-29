@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use contracts_behaviors::testing::within;
 use contracts_behaviors::{Contracted, Side};
@@ -15,7 +16,8 @@ use contracts_portal::memory::{self, Memory};
 use contracts_portal::{Ended, Session, Stream};
 use portal::NotStarted;
 use portal_remote::{
-    Capture, Display, Image, Input, Latest, Layout, Picture, Sharing, System, Viewer, remote, shown,
+    Capture, Display, Image, Input, Latest, Layout, Picture, Sharing, System, Viewer, ViewerInput,
+    ViewerOutages, remote, shown,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -28,6 +30,8 @@ pub struct Computer {
     /// How many times a display has been opened.
     pub opened: AtomicUsize,
     pub layout: Mutex<Option<Layout>>,
+    /// How long typing takes.
+    pub typing: Mutex<Duration>,
 }
 
 impl Computer {
@@ -39,6 +43,7 @@ impl Computer {
             done: Mutex::default(),
             opened: AtomicUsize::new(0),
             layout: Mutex::new(None),
+            typing: Mutex::default(),
         };
         computer.show("main", image(100, 70, 1));
         Arc::new(computer)
@@ -101,6 +106,11 @@ impl System for Computer {
     }
 
     async fn act(&self, input: Input) -> Result<(), String> {
+        if let Input::Text(text) = &input {
+            assert_ne!(text, "crash", "as a test asks");
+            let typing = *self.typing.lock().unwrap();
+            tokio::time::sleep(typing).await;
+        }
         self.done.lock().unwrap().push(input);
         Ok(())
     }
@@ -245,12 +255,9 @@ pub struct Shared {
     /// Whether the connection carries anything.
     pub up: watch::Sender<bool>,
     pub handle: Memory,
-    pub viewing: remote::viewer::Running<Line, (), (), (), ViewerInput, (), ()>,
+    pub viewing: remote::viewer::Running<Line, ViewerOutages, (), (), ViewerInput, (), ()>,
     pub showing: remote::shown::Running<Line>,
 }
-
-/// What the viewer's inputs keep, which the library names for itself.
-type ViewerInput = portal_remote::ViewerInput;
 
 /// Starts a session for `viewer` with `computer`, which has not let it in yet.
 pub async fn session(viewer: &Viewer<Line>, computer: &Arc<Computer>) -> Shared {

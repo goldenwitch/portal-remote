@@ -6,12 +6,11 @@ through [Portal](https://github.com/goldenwitch/portal), so the one you reach ne
 Portal Remote is a library, for applications that show one computer on another.
 [Portal Rescue](https://github.com/goldenwitch/portal-rescue) is one.
 
-[The journeys](design/README.md) say what people do with it, and how to tell that it worked.
-[Inside an application](design/inside-an-application.md) shows how to put it to work, and
-[the documents](design/documents.md) list the rest, and what comes next.
-
-It is at its start: the viewer and the computer shown work together, over a made-up computer. It can't read a
-real display yet.
+- [Inside an application](design/inside-an-application.md): how to put it to work.
+- [The journeys](design/README.md): what people do with it, and how to tell that it worked.
+- [What each side does in a session](design/session.md): the rules over [`remote.contract`](remote.contract).
+- [What carries what](design/stack.md): a diagram of the whole stack, from the page to the network.
+- [Vocabulary](design/vocabulary.md)
 
 ## Develop it
 

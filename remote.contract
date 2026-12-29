@@ -1,47 +1,53 @@
 # The conversations of Portal Remote, between the viewer and the computer shown. design/session.md
-# says what each side does in them.
+# says when each side sends these, and what it does about them.
 #
-# A display is known by its name, which it keeps when the computer restarts. Positions are in the
-# display's pixels, from its top left.
+# Names, labels and sizes are of the computer's displays. Positions are in a display's pixels, from its
+# top left. A reason is for a person to read.
 
-# The two sides hear from each other. The viewer says it is here half a second after each answer, so
-# at most one of these is on its way, and none pile up while the connection is lost.
-kind alive = viewer:Here hearing
+# Whether each side can be reached, and how many outages the viewer has noticed in this session.
+kind alive = viewer:Here(outages u64) hearing
 hearing = shown:Heard alive / shown:Leaving
 limit alive 1
 cancel alive viewer 256
 
-# The displays, and those that cannot be shown, with why. Listed ends a list, and a new list follows
-# when anything in it changes.
+# The displays: those that can be shown, and those that can't, with why. Listed ends the list, and the
+# whole list is sent again when anything in it changes. Gone says that no more will be sent.
 kind displays = viewer:Look looking
 looking = shown:Display(name text 256, label text 256, width u64, height u64) looking
         / shown:Hidden(name text 256, label text 256, reason text 1024) looking
         / shown:Listed looking / shown:Gone(reason text 1024)
 limit displays 1
+pace displays shown 64
 cancel displays viewer 256
 
-# A display's picture. Sized starts one of that size, with nothing drawn. Each Tile is up to 64 by 64
-# pixels, x tiles across and y down, as deflated RGBA. At Drawn, the viewer has the display exactly as
-# it was when it was read.
+# A display's picture. Sized starts one of that size, with nothing drawn. The picture is cut into tiles
+# of 64 by 64 pixels from its top left, smaller at the right and bottom edges. Tile is the one x across
+# and y down, from 0: its rows of pixels from the top, each pixel a red, green, blue and alpha byte, in
+# zlib's format (RFC 1950). At Drawn, the picture is exactly the display as it was read. Caught says that
+# everything before it was sent before the viewer had noticed that many outages. Gone says that no more
+# will be sent.
 kind picture = viewer:Show(display text 256) opening
 opening = shown:Refused(reason text 1024) / shown:Sized(width u64, height u64) drawing
 drawing = shown:Tile(x u64, y u64, data bytes 32768) drawing / shown:Drawn drawing
+        / shown:Caught(outages u64) drawing
         / shown:Sized(width u64, height u64) drawing / shown:Gone(reason text 1024)
 limit picture 8
 pace picture shown 64
 cancel picture viewer 256
 
-# Using the computer. The shown side says how many of the inputs with this number it has taken, and
-# ends this to stop taking them. It ignores any that arrive afterwards.
+# Using the computer. Taking says that the shown side does the inputs that are sent with this number, Took
+# how many of them it has done in all, and Stopped that it does no more.
 kind control = viewer:Control(number u64) deciding
 deciding = shown:Refused(reason text 1024) / shown:Taking controlling
 controlling = shown:Took(through u64) controlling / shown:Stopped(reason text 1024)
 limit control 1
 cancel control viewer 256
 
-# The inputs, once the control with this number is Taking. A key is its USB HID usage on the keyboard
-# page. Buttons are 0 left, 1 right, 2 middle, 3 back, 4 forward. Scrolling is in 120ths of a wheel's
-# notch, in two's complement: across is positive to the right, along is positive downwards.
+# The inputs of the control with this number: each message but Begin and Done is one. A Key is the one in
+# that place on a keyboard, whatever is printed on it, by its usage on the keyboard page of USB's HID usage
+# tables, and one past 0xE7 does nothing. Text is what was typed, whatever keyboard either computer has. Buttons are 0 left, 1 right, 2
+# middle, 3 back and 4 forward, and any other does nothing. Scroll is in 120ths of a wheel's notch, as 64-bit
+# two's complement: across is positive to the right, and along is positive downwards.
 kind input = viewer:Begin(number u64) sending
 sending = viewer:Key(code u64, down bool) sending
         / viewer:Text(text text 4096) sending
@@ -53,11 +59,15 @@ limit input 1
 pace input viewer 64
 cancel input viewer 256
 
-# How a display's pixels are read, where the computer had to work that out: asked for, or corrected.
+# How a display's pixels lie in memory, where the shown side had to work that out: Ask gives the layout it
+# uses, and Correct replaces it for every picture of that display. The stride is the bytes from the start of
+# one row to the next. The format is Linux's DRM name for how a pixel's bytes are its colors, such as
+# xrgb8888.
 kind layout = viewer:Ask(display text 256) laying
             / viewer:Correct(display text 256, width u64, height u64, stride u64, format text 32) laying
 laying = shown:Laid(width u64, height u64, stride u64, format text 32) / shown:Refused(reason text 1024)
 limit layout 1
+cancel layout viewer 256
 
 precede alive picture
 precede control picture

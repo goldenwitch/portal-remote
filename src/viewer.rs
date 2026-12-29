@@ -6,24 +6,33 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use contracts_behaviors::typed::{Answer, Awaited, Given, Next, Source, Typed, stock};
-use contracts_behaviors::{ConversationId, Session};
+use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, Typed, stock};
+use contracts_behaviors::{ConversationId, Refusal, Session};
 use tokio::sync::{Notify, watch};
 use tokio::time::{sleep, timeout};
 
 use crate::remote::{self, alive, control, displays, input, layout, picture};
 use crate::{Display, HERE_EVERY, Held, Image, Input, Layout, QUIET_AFTER};
 
-type Kinds<S> = remote::viewer::Kinds<S, (), (), (), ViewerInput, (), ()>;
+/// What running the viewer's bindings gives [`Viewer::join`].
+pub type ViewerKinds<S> = remote::viewer::Kinds<S, ViewerOutages, (), (), ViewerInput, (), ()>;
 
 /// The viewer's bindings, which the application passes with its own.
-pub type ViewerBindings = remote::viewer::Bindings<(), (), (), ViewerInput, (), ()>;
+pub type ViewerBindings = remote::viewer::Bindings<ViewerOutages, (), (), ViewerInput, (), ()>;
+
+/// What the bindings keep for `alive`: how many outages the viewer has noticed in the session. The type of a
+/// side's `Running` names it.
+pub type ViewerOutages = Arc<AtomicU64>;
 
 /// What the bindings keep for the viewer's inputs, which the type of a side's `Running` names.
 pub type ViewerInput = Arc<Grip>;
 
 /// The longest text one message carries, in bytes.
 const TEXT: usize = 4096;
+
+/// The longest name of a display, in bytes, and the most displays a computer has.
+const NAME: usize = 256;
+const DISPLAYS: usize = 256;
 
 const LEFT: &str = "the viewer left";
 
@@ -50,13 +59,16 @@ pub struct Displays {
 /// One session, by its number among those joined.
 struct Joined<S: Session> {
     number: u64,
-    kinds: Kinds<S>,
+    /// How many outages have been noticed in it.
+    outages: ViewerOutages,
+    kinds: ViewerKinds<S>,
 }
 
 impl<S: Session> Clone for Joined<S> {
     fn clone(&self) -> Self {
         Self {
             number: self.number,
+            outages: self.outages.clone(),
             kinds: self.kinds.clone(),
         }
     }
@@ -73,13 +85,13 @@ async fn left<S: Session>(mut sessions: Sessions<S>, number: u64) {
 
 /// A conversation this side opened, cancelled when dropped.
 struct Open<S: Session, R> {
-    kinds: Kinds<S>,
+    kinds: ViewerKinds<S>,
     id: ConversationId,
     answers: Awaited<R>,
 }
 
 impl<S: Session, R: Typed> Open<S, R> {
-    fn new(kinds: &Kinds<S>, answers: Awaited<R>) -> Self {
+    fn new(kinds: &ViewerKinds<S>, answers: Awaited<R>) -> Self {
         Self {
             kinds: kinds.clone(),
             id: answers.id(),
@@ -87,11 +99,11 @@ impl<S: Session, R: Typed> Open<S, R> {
         }
     }
 
-    /// The other side's next message, or none once the conversation has ended.
-    async fn next(&mut self) -> Option<R> {
+    /// The other side's next message, or how the conversation ended.
+    async fn next(&mut self) -> Result<R, End> {
         match self.answers.next().await {
-            Next::Received(message) => Some(message),
-            Next::End(_) => None,
+            Next::Received(message) => Ok(message),
+            Next::End(end) => Err(end),
         }
     }
 }
@@ -102,7 +114,7 @@ impl<S: Session, R> Drop for Open<S, R> {
     }
 }
 
-fn cancel<S: Session>(kinds: &Kinds<S>, id: ConversationId) {
+fn cancel<S: Session>(kinds: &ViewerKinds<S>, id: ConversationId) {
     // It is refused where the conversation has ended, which is as well.
     let _ = kinds.cancel(id, LEFT);
 }
@@ -116,8 +128,8 @@ pub struct Viewer<S: Session> {
     presence: Arc<watch::Sender<Presence>>,
     displays: Arc<watch::Sender<Displays>>,
     pictures: Pictures,
-    /// The control the viewer has, which each of its users shares.
-    grip: tokio::sync::Mutex<Option<Arc<Grip>>>,
+    /// The control the viewer has, with its session's number, which each of its users shares.
+    grip: tokio::sync::Mutex<Option<(u64, Arc<Grip>)>>,
 }
 
 impl<S: Session> Default for Viewer<S> {
@@ -150,11 +162,12 @@ impl<S: Session> Viewer<S> {
     pub fn bindings() -> ViewerBindings {
         remote::viewer::Bindings {
             alive: alive::Viewer::new(alive::ViewerSources {
-                context: Given::<()>::new(),
-                alive: |_, _| {
-                    stock::once(async {
+                context: Given::<ViewerOutages>::new(),
+                alive: |outages: Arc<ViewerOutages>, _| {
+                    stock::once(async move {
                         sleep(HERE_EVERY).await;
-                        alive::Alive::Here
+                        let outages = outages.load(Ordering::SeqCst);
+                        remote::Here { outages }.into()
                     })
                 },
             }),
@@ -170,15 +183,17 @@ impl<S: Session> Viewer<S> {
     }
 
     /// Takes up a session, from what running its bindings gave, in place of the one before.
-    pub fn join(&self, kinds: Kinds<S>) {
-        let number = next_number();
+    pub fn join(&self, kinds: ViewerKinds<S>) {
+        let (number, outages) = (next_number(), ViewerOutages::default());
         self.sessions.send_replace(Some(Joined {
             number,
+            outages: outages.clone(),
             kinds: kinds.clone(),
         }));
         tokio::spawn(hear(
             kinds,
             number,
+            outages,
             self.sessions.clone(),
             self.presence.clone(),
         ));
@@ -252,17 +267,20 @@ impl<S: Session> Viewer<S> {
     /// Why it does not, for a person to read where the computer said.
     pub async fn hands(&self) -> Result<Hands, NotTaken> {
         let mut shared = self.grip.lock().await;
-        if let Some(hands) = shared.as_ref().and_then(|grip| grip.join(&self.presence)) {
-            return Ok(hands);
-        }
-        *shared = None;
         let sessions = self.sessions.subscribe();
         let joined = sessions.borrow().clone().ok_or(NotTaken::Apart)?;
+        if let Some((session, grip)) = shared.take()
+            && session == joined.number
+            && let Some(hands) = grip.join(&self.presence)
+        {
+            *shared = Some((session, grip));
+            return Ok(hands);
+        }
         let (grip, hands) = tokio::select! {
             () = left(sessions.clone(), joined.number) => return Err(NotTaken::Apart),
             taken = take(&joined.kinds, sessions, joined.number, &self.presence) => taken?,
         };
-        *shared = Some(grip);
+        *shared = Some((joined.number, grip));
         Ok(hands)
     }
 
@@ -293,19 +311,45 @@ impl<S: Session> Viewer<S> {
     }
 
     async fn lay(&self, asked: layout::Layout) -> Result<Layout, NotTaken> {
-        let joined = self.sessions.borrow().clone().ok_or(NotTaken::Apart)?;
-        let answers = joined.kinds.layout.open_awaited_when_room(asked, ()).await;
-        // A layout can't be cancelled: it is answered at once, or the session is over.
-        match answers.map_err(|_| NotTaken::Apart)?.next().await {
-            Next::Received(layout::Received::Laid(laid)) => Ok(Layout {
+        let sessions = self.sessions.subscribe();
+        let joined = sessions.borrow().clone().ok_or(NotTaken::Apart)?;
+        let answering = async {
+            let layouts = &joined.kinds.layout;
+            let answers = layouts.open_awaited_when_room(asked, ()).await;
+            Open::new(&joined.kinds, answers.map_err(|refusal| refused(&refusal))?)
+                .next()
+                .await
+                .map_err(|end| ended(&end))
+        };
+        let answer = tokio::select! {
+            () = left(sessions, joined.number) => return Err(NotTaken::Apart),
+            answer = answering => answer.map_err(|why| why.map_or(NotTaken::Apart, NotTaken::Refused))?,
+        };
+        match answer {
+            layout::Received::Laid(laid) => Ok(Layout {
                 width: laid.width,
                 height: laid.height,
                 stride: laid.stride,
                 format: laid.format,
             }),
-            Next::Received(layout::Received::Refused(no)) => Err(NotTaken::Refused(no.reason)),
-            Next::End(_) => Err(NotTaken::Apart),
+            layout::Received::Refused(no) => Err(NotTaken::Refused(no.reason)),
         }
+    }
+}
+
+/// Why a conversation could not be opened, or none where that is the session's end.
+fn refused(refusal: &Refusal) -> Option<String> {
+    match refusal {
+        Refusal::Closed | Refusal::SessionOver => None,
+        other => Some(format!("it could not be asked: {other}")),
+    }
+}
+
+/// Why a conversation ended without the computer saying, or none where that is the session's end.
+fn ended(end: &End) -> Option<String> {
+    match end {
+        End::Lost => None,
+        other => Some(format!("it ended early: {other}")),
     }
 }
 
@@ -341,8 +385,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Asks the computer whether it is there, and says how it answers, until the session is over.
 async fn hear<S: Session>(
-    kinds: Kinds<S>,
+    kinds: ViewerKinds<S>,
     number: u64,
+    outages: ViewerOutages,
     sessions: Arc<watch::Sender<Option<Joined<S>>>>,
     presence: Arc<watch::Sender<Presence>>,
 ) {
@@ -358,7 +403,10 @@ async fn hear<S: Session>(
     };
     tell(Presence::Apart);
     let answering = async {
-        let opened = kinds.alive.open_awaited_when_room(remote::Here, ()).await;
+        let opened = kinds
+            .alive
+            .open_awaited_when_room(remote::Here { outages: 0 }, outages.clone())
+            .await;
         let Ok(answers) = opened else { return };
         let mut answers = Open::new(&kinds, answers);
         // The session is over once the conversation ends, or the computer says it is leaving.
@@ -366,13 +414,15 @@ async fn hear<S: Session>(
             let answer = match timeout(QUIET_AFTER, answers.next()).await {
                 Ok(answer) => answer,
                 Err(_) => {
+                    // Counted first, so that no picture is current once the outage is told.
+                    outages.fetch_add(1, Ordering::SeqCst);
                     tell(Presence::Quiet);
                     answers.next().await
                 }
             };
             match answer {
-                Some(alive::Received::Heard) => tell(Presence::Here),
-                Some(alive::Received::Leaving) | None => return,
+                Ok(alive::Received::Heard) => tell(Presence::Here),
+                Ok(alive::Received::Leaving) | Err(_) => return,
             }
         }
     };
@@ -385,14 +435,19 @@ async fn hear<S: Session>(
 }
 
 /// Keeps `displays` as the computer tells them.
-async fn follow<S: Session>(kinds: &Kinds<S>, displays: &watch::Sender<Displays>) {
+async fn follow<S: Session>(kinds: &ViewerKinds<S>, displays: &watch::Sender<Displays>) {
     // At its limit, the computer is already telling them.
     let Ok(answers) = kinds.displays.open_awaited(remote::Look, ()) else {
         return;
     };
     let mut answers = Open::new(kinds, answers);
     let mut list = Vec::new();
-    while let Some(told) = answers.next().await {
+    while let Ok(told) = answers.next().await {
+        if list.len() > DISPLAYS {
+            let refused = Some("the computer tells of too many displays".to_owned());
+            displays.send_modify(|displays| displays.refused = refused);
+            return;
+        }
         match told {
             displays::Received::Display(it) => list.push(Display {
                 name: it.name,
@@ -423,6 +478,9 @@ struct Seen {
     image: Option<Arc<Image>>,
     /// Whether the computer is still sending it.
     live: bool,
+    /// The outages noticed in its session, and those it has caught up with.
+    outages: ViewerOutages,
+    caught: u64,
     ended: Option<String>,
 }
 
@@ -454,7 +512,7 @@ impl Picture {
         let seen = self.seen.borrow_and_update();
         Latest {
             image: seen.image.clone(),
-            current: here && seen.live,
+            current: here && seen.live && seen.outages.load(Ordering::SeqCst) == seen.caught,
             ended: seen.ended.clone(),
         }
     }
@@ -486,7 +544,7 @@ async fn show<S: Session>(
                 };
                 let ended = tokio::select! {
                     () = left(sessions.clone(), joined.number) => None,
-                    ended = receive(&joined.kinds, &display, &shared) => ended,
+                    ended = receive(&joined, &display, &shared) => ended,
                 };
                 shared.send_modify(|seen| seen.live = false);
                 if let Some(why) = ended {
@@ -515,18 +573,30 @@ async fn show<S: Session>(
 
 /// Receives a display over one session, and why it ended, or none where the session did.
 async fn receive<S: Session>(
-    kinds: &Kinds<S>,
+    joined: &Joined<S>,
     display: &str,
     shared: &watch::Sender<Seen>,
 ) -> Option<String> {
+    let kinds = &joined.kinds;
+    shared.send_modify(|seen| {
+        seen.outages = joined.outages.clone();
+        seen.caught = joined.outages.load(Ordering::SeqCst);
+    });
     let show = remote::Show {
         display: display.to_owned(),
     };
     let opened = kinds.picture.open_awaited_when_room(show, ()).await;
-    let mut answers = Open::new(kinds, opened.ok()?);
+    let mut answers = match opened {
+        Ok(answers) => Open::new(kinds, answers),
+        Err(refusal) => return refused(&refusal),
+    };
     let mut drawing: Option<Arc<Image>> = None;
     let unreadable = || Some("the computer sent a picture that can't be read".to_owned());
-    while let Some(sent) = answers.next().await {
+    loop {
+        let sent = match answers.next().await {
+            Ok(sent) => sent,
+            Err(end) => return ended(&end),
+        };
         match sent {
             picture::Received::Sized(size) => match Image::blank(size.width, size.height) {
                 Some(blank) => drawing = Some(Arc::new(blank)),
@@ -548,11 +618,13 @@ async fn receive<S: Session>(
                     seen.live = true;
                 });
             }
+            picture::Received::Caught(caught) => {
+                shared.send_modify(|seen| seen.caught = caught.outages);
+            }
             picture::Received::Refused(no) => return Some(no.reason),
             picture::Received::Gone(gone) => return Some(gone.reason),
         }
     }
-    None
 }
 
 /// The viewer's use of the computer, from one `Control` until it stops, shared by its users.
@@ -659,7 +731,7 @@ impl Grip {
 
 /// Takes control over one session, with its first user.
 async fn take<S: Session>(
-    kinds: &Kinds<S>,
+    kinds: &ViewerKinds<S>,
     sessions: Sessions<S>,
     session: u64,
     presence: &watch::Sender<Presence>,
@@ -672,8 +744,8 @@ async fn take<S: Session>(
         .await;
     let mut answers = Open::new(kinds, opened.map_err(|_| NotTaken::Apart)?);
     match answers.next().await {
-        Some(control::Received::Taking) => {}
-        Some(control::Received::Refused(no)) => return Err(NotTaken::Refused(no.reason)),
+        Ok(control::Received::Taking) => {}
+        Ok(control::Received::Refused(no)) => return Err(NotTaken::Refused(no.reason)),
         _ => return Err(NotTaken::Apart),
     }
     let grip = Arc::new(Grip {
@@ -692,11 +764,11 @@ async fn take<S: Session>(
         let following = async {
             loop {
                 match answers.next().await {
-                    Some(control::Received::Took(took)) => {
+                    Ok(control::Received::Took(took)) => {
                         held.progress
                             .send_modify(|progress| progress.taken = took.through);
                     }
-                    Some(control::Received::Stopped(stopped)) => return stopped.reason,
+                    Ok(control::Received::Stopped(stopped)) => return stopped.reason,
                     _ => return "the session ended".to_owned(),
                 }
             }
@@ -785,6 +857,8 @@ pub enum NotSent {
     /// The computer can't be reached for now. What is done meanwhile would be done to a picture that is
     /// out of date, so it is dropped, except that keys and buttons can be released.
     Quiet,
+    /// It is somewhere on a display whose name is longer than any display's, 256 bytes.
+    NoSuchDisplay,
     /// The computer stopped taking inputs, and why. [`Viewer::hands`] asks again.
     Stopped(String),
 }
@@ -793,6 +867,7 @@ impl fmt::Display for NotSent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Quiet => f.write_str("the computer can't be reached for now"),
+            Self::NoSuchDisplay => f.write_str("the computer has no such display"),
             Self::Stopped(why) => write!(f, "the computer stopped taking input: {why}"),
         }
     }
@@ -807,6 +882,9 @@ impl Hands {
     ///
     /// Why it was not sent.
     pub fn send(&self, input: Input) -> Result<Arrival, NotSent> {
+        if input.at().is_some_and(|at| at.display.len() > NAME) {
+            return Err(NotSent::NoSuchDisplay);
+        }
         let holds = input.holds();
         let releases = matches!(holds, Some((_, false)));
         let here = *self.presence.borrow() == Presence::Here;

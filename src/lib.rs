@@ -3,7 +3,7 @@
 //! what people do with it, and `design/inside-an-application.md` how an application puts it to work.
 //!
 //! The computer whose screen it is runs [`shown`], over a [`System`] that reads its displays and
-//! presses its keys. The other runs a [`Viewer`].
+//! does what the viewer's users do. The other runs a [`Viewer`].
 //!
 //! ```
 //! # async fn example<S: contracts_behaviors::Session>(viewer: portal_remote::Viewer<S>) {
@@ -29,7 +29,7 @@ pub use shown::{Sharing, shown};
 pub use system::{Capture, Display, Layout, System};
 pub use viewer::{
     Arrival, Displays, Hands, Latest, NotSent, NotTaken, Picture, Presence, Unarrived, Viewer,
-    ViewerBindings, ViewerInput,
+    ViewerBindings, ViewerInput, ViewerKinds, ViewerOutages,
 };
 
 contracts_behaviors::include_contract!(remote);

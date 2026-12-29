@@ -2,6 +2,7 @@
 //! Letting a viewer in, showing it displays, and doing what it says.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use contracts_behaviors::testing::{idle, within};
 use portal_remote::{
@@ -64,7 +65,7 @@ async fn stopping_takes_effect_at_the_computer_shown_whatever_the_viewer_does() 
     let late = hands.send(key(5, true)).expect("sent");
     shared.sharing.stop("that's enough");
     tokio::task::yield_now().await;
-    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(computer.done(), [key(4, false)], "released at once");
     computer.show("main", image(100, 70, 2));
     shared.up.send_replace(true);
@@ -236,7 +237,7 @@ async fn a_key_two_users_hold_stays_down_until_both_let_go() {
 async fn giving_up_on_hands_lets_another_have_them() {
     let (viewer, computer) = (Viewer::new(), Computer::new());
     let shared = session(&viewer, &computer).await;
-    let impatient = tokio::time::timeout(std::time::Duration::from_secs(1), viewer.hands());
+    let impatient = tokio::time::timeout(Duration::from_secs(1), viewer.hands());
     assert!(impatient.await.is_err());
     shared.sharing.allow();
     assert!(within(viewer.hands()).await.is_ok());
@@ -290,4 +291,84 @@ async fn the_session_can_finish_once_the_viewer_leaves() {
 #[tokio::test(start_paused = true)]
 async fn the_session_can_finish_once_the_computer_shown_leaves() {
     leaving(|_, shared| shared.sharing.leave("goodbye")).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_cuts_short_what_is_being_done_and_says_when_nothing_is_held() {
+    let (viewer, computer, shared) = let_in().await;
+    let hands = within(viewer.hands()).await.expect("let in");
+    *computer.typing.lock().unwrap() = Duration::from_secs(20);
+    hands.send(key(0xe1, true)).expect("sent");
+    hands.send(Input::Text("slow".to_owned())).expect("sent");
+    idle().await;
+    shared.sharing.stop("that's enough");
+    let released = tokio::time::timeout(Duration::from_secs(1), shared.sharing.released());
+    released.await.expect("at once");
+    assert_eq!(computer.done(), [key(0xe1, true), key(0xe1, false)]);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(computer.done(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_input_that_fails_badly_ends_the_control_and_releases_what_is_held() {
+    let (viewer, computer, _shared) = let_in().await;
+    let hands = within(viewer.hands()).await.expect("let in");
+    hands.send(key(0xe1, true)).expect("sent");
+    let failed = hands.send(Input::Text("crash".to_owned())).expect("sent");
+    assert!(within(failed.arrived()).await.is_err());
+    assert_eq!(computer.done(), [key(0xe1, true), key(0xe1, false)]);
+    let again = within(viewer.hands()).await.expect("let in");
+    let pressed = again.send(key(4, true)).expect("sent");
+    within(pressed.arrived()).await.expect("arrived");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_users_mistake_does_not_end_anothers_control() {
+    let (viewer, computer, _shared) = let_in().await;
+    let person = within(viewer.hands()).await.expect("let in");
+    let script = within(viewer.hands()).await.expect("let in");
+    person.send(key(4, true)).expect("sent");
+    let nowhere = Input::Move(Point {
+        display: "x".repeat(257),
+        x: 0,
+        y: 0,
+    });
+    assert_eq!(script.send(nowhere).err(), Some(NotSent::NoSuchDisplay));
+    // Not a key on any keyboard.
+    script.send(key(1 << 40, true)).expect("sent");
+    idle().await;
+    assert_eq!(computer.done(), [key(4, true)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_picture_that_cannot_be_asked_for_says_so() {
+    let (viewer, _computer, _shared) = let_in().await;
+    let mut picture = viewer.picture(&"x".repeat(257));
+    until(&mut picture, |latest| latest.ended.is_some()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_layout_question_does_not_hold_the_session_open() {
+    let (viewer, computer) = (Viewer::new(), Computer::new());
+    let shared = session(&viewer, &computer).await;
+    let (answer, ()) = tokio::join!(viewer.layout("main"), async {
+        idle().await;
+        viewer.leave();
+    });
+    assert_eq!(answer, Err(NotTaken::Apart));
+    shared.viewing.close();
+    shared.showing.close();
+    within(shared.showing.finished()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hands_asked_for_just_after_joining_are_in_the_new_session() {
+    let (viewer, computer, _shared) = let_in().await;
+    let _before = within(viewer.hands()).await.expect("let in");
+    let next = session(&viewer, &computer).await;
+    next.sharing.allow();
+    let hands = within(viewer.hands()).await.expect("let in");
+    idle().await;
+    let pressed = hands.send(key(4, true)).expect("sent");
+    within(pressed.arrived()).await.expect("arrived");
 }
