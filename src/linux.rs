@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, watch};
 
 use crate::{Capture, Display, Image, Input, NoPicture, NotDone, Point, System};
@@ -42,8 +43,8 @@ const FRAME: Duration = Duration::from_millis(16);
 /// How long that becomes at most, where the kernel keeps telling of changes that none can be seen of.
 const BUSY: Duration = Duration::from_millis(64);
 
-/// How long at most until a display that doesn't change is read again. The kernel tells of each change to the console,
-/// but for its cursor's blinking, and of none that a program makes that has taken the display over.
+/// How long at most until a display that doesn't change is read again. The kernel tells of what is written on the
+/// console, and so of nearly each change to it, and of nothing that a program draws by itself.
 const STILL_CONSOLE: Duration = Duration::from_millis(500);
 const STILL: Duration = Duration::from_millis(100);
 
@@ -72,7 +73,7 @@ impl Linux {
     #[must_use]
     pub fn new() -> Self {
         // Without IO this panics here, and not once a display is opened.
-        drop(console::News::new());
+        drop(console::News::open().and_then(console::News::of));
         let screens = Arc::new(Screens::default());
         screens.look();
         let looking = Arc::downgrade(&screens);
@@ -260,10 +261,11 @@ impl System for Linux {
     }
 
     async fn open(&self, display: &str) -> Result<Reading, NoPicture> {
+        let news = blocking(console::News::open).await?;
         Ok(Reading {
             screens: self.screens.clone(),
             acted: self.screens.acted.subscribe(),
-            news: console::News::new().map(Arc::new),
+            news: news.and_then(console::News::of).map(Arc::new),
             display: display.into(),
             last: Last::None,
             read: Instant::now(),
@@ -389,11 +391,15 @@ impl Reading {
     }
 
     /// Sets how long it now waits, by whether it was found changed.
-    fn found(&mut self, changed: bool, console: bool) {
+    fn found(&mut self, change: Change, console: bool) {
         let tells = console && self.news.is_some();
         let longest = if tells { STILL_CONSOLE } else { STILL };
-        // A change to the console that isn't told of is its cursor's, which nothing waits for.
-        let is_news = changed && (self.is_told || !tells);
+        let is_news = match change {
+            Change::None => false,
+            // One to the console that isn't told of is its cursor's blinking, which nothing waits for.
+            Change::Character => self.is_told || !tells,
+            Change::More => true,
+        };
         self.pause = if is_news {
             FRAME
         } else {
@@ -410,6 +416,23 @@ impl Reading {
             .elapsed()
             >= MOMENT
     }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // The kernel takes a while to forget who it tells, which would hold up the session's other tasks.
+        if let (Some(news), Ok(runtime)) = (self.news.take(), Handle::try_current()) {
+            runtime.spawn_blocking(move || drop(news));
+        }
+    }
+}
+
+/// How much of a display was found changed.
+enum Change {
+    None,
+    /// No more than a character of the console.
+    Character,
+    More,
 }
 
 /// What a display last gave.
@@ -438,15 +461,22 @@ impl Capture for Reading {
                     news.heard();
                 }
                 let now = screens.read(&display)?;
-                if matches!(last, Last::Shown(last) if *last == now) {
-                    return Ok(None);
-                }
+                let change = match last {
+                    Last::Shown(last) if *last == now => return Ok(None),
+                    Last::Shown(last) if now.is_a_character_from(&last) => Change::Character,
+                    _ => Change::More,
+                };
                 let image = now.image();
-                Ok(Some((Arc::new(now), image)))
+                Ok(Some((change, Arc::new(now), image)))
             });
             let read = read.await?;
             let console = blocking(fbdev::console_is_shown).await?;
-            self.found(matches!(read, Ok(Some(_))), console);
+            let (change, read) = match read {
+                Ok(Some((change, now, image))) => (change, Ok(Some((now, image)))),
+                Ok(None) => (Change::None, Ok(None)),
+                Err(why) => (Change::None, Err(why)),
+            };
+            self.found(change, console);
             match read {
                 Ok(now) => {
                     self.nothing_since = None;

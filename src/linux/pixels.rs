@@ -105,6 +105,23 @@ impl Raw {
         (self.width, self.height) == (other.width, other.height)
     }
 
+    /// Whether it differs from `before` by no more than a character of the console does.
+    pub fn is_a_character_from(&self, before: &Self) -> bool {
+        /// More pixels than a character is wide or high.
+        const MOST: usize = 64;
+        if (self.stride, self.bytes.len()) != (before.stride, before.bytes.len()) {
+            return false;
+        }
+        let mut differ = (self.bytes.chunks(self.stride))
+            .zip(before.bytes.chunks(before.stride))
+            .filter(|(now, before)| now != before);
+        let is_narrow = |(now, before): (&[u8], &[u8])| {
+            let bytes = now.iter().zip(before).filter(|(now, before)| now != before);
+            bytes.count() <= MOST * self.format.bytes()
+        };
+        differ.by_ref().take(MOST).all(is_narrow) && differ.next().is_none()
+    }
+
     /// The picture it is.
     pub fn image(&self) -> Result<Image, String> {
         let row = self.width * self.format.bytes();
@@ -123,6 +140,28 @@ impl Raw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blinking_cursor_is_told_from_a_program_that_draws() {
+        let drawn = |width: usize, height: usize| {
+            let mut bytes = vec![0; 640 * 480 * 4];
+            for row in bytes.chunks_mut(640 * 4).skip(100).take(height) {
+                row[400..400 + width * 4].fill(255);
+            }
+            Raw {
+                width: 640,
+                height: 480,
+                stride: 640 * 4,
+                format: Format::Xrgb8888,
+                bytes,
+            }
+        };
+        let blank = drawn(0, 0);
+        assert!(drawn(8, 16).is_a_character_from(&blank));
+        assert!(blank.is_a_character_from(&drawn(32, 64)));
+        assert!(!drawn(200, 16).is_a_character_from(&blank));
+        assert!(!drawn(8, 200).is_a_character_from(&blank));
+    }
 
     /// Each format's bytes for one orange: red full, green half, blue none.
     #[test]

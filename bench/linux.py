@@ -430,6 +430,8 @@ class Machine:
 def run(name, folder, built):
     machine = Machine(name, folder, *built)
     machine.run()
+    with open(machine.said.name) as said:
+        machine.last = [line.strip()[:120] for line in said][-60:]
     return machine
 
 
@@ -454,6 +456,8 @@ def main():
         print(f'{"FAILED" if machine.failed else "ok":7}{machine.name}{lag}')
         for what in machine.failed:
             print(f'       {what}')
+        if machine.failed:
+            print('       It last said:', *machine.last, sep='\n         ')
     print(f'in {time.monotonic() - began:.0f} seconds')
     sys.exit(any(machine.failed for machine in machines))
 

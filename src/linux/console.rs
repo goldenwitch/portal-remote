@@ -355,14 +355,18 @@ fn wait(process: libc::pid_t, how: libc::c_int) -> bool {
 pub struct News(AsyncFd<File>);
 
 impl News {
-    /// None where the kernel doesn't tell, or not this program.
+    /// What it is told by, or none where the kernel doesn't tell, or not this program. It can wait for the kernel.
+    pub fn open() -> Option<File> {
+        // The characters on it. They are news until they are read, and again once one changes.
+        File::open("/dev/vcsa").ok()
+    }
+
+    /// Of what [`News::open`] gave.
     ///
     /// # Panics
     ///
     /// Outside a Tokio runtime that has IO.
-    pub fn new() -> Option<Self> {
-        // The characters on it. They are news until they are read, and again once one changes.
-        let console = File::open("/dev/vcsa").ok()?;
+    pub fn of(console: File) -> Option<Self> {
         // SAFETY: a `File` gives the same descriptor for as long as it is there, and what it is put in keeps it open.
         #[allow(unsafe_code)]
         let news = unsafe { AsyncFd::register_with_interest(console, Interest::PRIORITY) };
