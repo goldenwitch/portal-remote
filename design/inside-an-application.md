@@ -93,5 +93,6 @@ application SHOULD then say that the computer isn't answering, since keys left o
 ## With a page
 
 A page is reached over the application's own connection, which can break while the session goes on, as when a phone sleeps.
-Portal Remote can't see that connection. The application MUST call `viewer.release()` when the page
+Portal Remote can't see that connection. `Image::changed` gives the parts of a picture that differ from the one the page has, and
+`Image::tile` each of them, compressed, for the page to draw. The application MUST call `viewer.release()` when the page
 closes, or when it finds that it can't reach it, so that no key is left down.

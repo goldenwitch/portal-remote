@@ -44,16 +44,15 @@ const MOMENT: u32 = 20;
 /// The displays, keyboard and pointer of this computer.
 pub struct Linux {
     screens: Arc<Screens>,
-    hands: tokio::sync::Mutex<uinput::Hands>,
+    /// Or why this computer has no keyboard and pointer for it.
+    hands: tokio::sync::Mutex<Result<uinput::Hands, String>>,
 }
 
 impl Linux {
-    /// This computer. It looks for its displays from now on, in a Tokio task.
-    ///
-    /// # Errors
-    ///
-    /// Why no keyboard can be made for it, as where the program isn't root's.
-    pub fn new() -> Result<Self, String> {
+    /// This computer. It looks for its displays from now on, in a Tokio task. Where no keyboard can be made for it,
+    /// as where the program isn't root's, its displays are still shown and each input is told as not done, with why.
+    #[must_use]
+    pub fn new() -> Self {
         let screens = Arc::new(Screens::default());
         screens.look();
         let looking = Arc::downgrade(&screens);
@@ -71,10 +70,10 @@ impl Linux {
                 }
             }
         });
-        Ok(Self {
+        Self {
             screens,
-            hands: tokio::sync::Mutex::new(uinput::Hands::new()?),
-        })
+            hands: tokio::sync::Mutex::new(uinput::Hands::new()),
+        }
     }
 }
 
@@ -202,6 +201,12 @@ async fn blocking<T: Send + 'static>(
     done.map_err(|_| "the display could not be read".to_owned())
 }
 
+impl Default for Linux {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl System for Linux {
     type Capture = Reading;
 
@@ -233,7 +238,10 @@ impl System for Linux {
                 }
             })
         });
-        self.hands.lock().await.act(input, aim).await
+        match &mut *self.hands.lock().await {
+            Ok(hands) => hands.act(input, aim).await,
+            Err(why) => Err(NotDone::This(why.clone())),
+        }
     }
 
     async fn layout(&self, display: &str) -> Option<Layout> {

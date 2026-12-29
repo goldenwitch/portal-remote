@@ -95,10 +95,14 @@ impl Image {
         }))
     }
 
-    /// The tiles that differ from `before`, an image of the same size, or every tile without one.
-    pub(crate) fn changed(&self, before: Option<&Self>) -> Vec<(u64, u64)> {
+    /// The tiles that differ from `before`, by how many are left of each and above it, or every tile where there is
+    /// no image before or it has another size. A tile is 64 by 64 pixels, or smaller at the right and bottom edges.
+    /// An application whose page is drawn over a connection of its own sends it these.
+    #[must_use]
+    pub fn changed(&self, before: Option<&Self>) -> Vec<(u64, u64)> {
         let across = self.width.div_ceil(TILE) as u64;
         let down = self.height.div_ceil(TILE) as u64;
+        let before = before.filter(|before| self.same_size(before));
         (0..down)
             .flat_map(|y| (0..across).map(move |x| (x, y)))
             .filter(|&(x, y)| {
@@ -112,9 +116,10 @@ impl Image {
             .collect()
     }
 
-    /// Tile `x`, `y`, deflated as zlib's format holds it, which a page's
-    /// `DecompressionStream("deflate")` reads.
-    pub(crate) fn tile(&self, x: u64, y: u64) -> Vec<u8> {
+    /// Tile `x`, `y`'s pixels by rows, as [`Image::pixels`] has them, in zlib's format, which a page's
+    /// `DecompressionStream("deflate")` reads. It is empty for a tile past the edges.
+    #[must_use]
+    pub fn tile(&self, x: u64, y: u64) -> Vec<u8> {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         for row in self.rows(x, y).into_iter().flatten() {
             encoder
@@ -202,6 +207,9 @@ mod tests {
         now.pixels[(69 * 100 + 99) * 4] ^= 1;
         assert_eq!(now.changed(Some(&before)), [(1, 1)]);
         assert_eq!(before.changed(Some(&before)), []);
+        let smaller = Image::blank(64, 64).expect("an image");
+        assert_eq!(before.changed(Some(&smaller)).len(), 4);
+        assert_eq!(smaller.changed(Some(&before)), [(0, 0)]);
     }
 
     #[test]

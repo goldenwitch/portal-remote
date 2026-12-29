@@ -165,7 +165,7 @@ mod linux {
             .await
             .expect("both sides");
         let (_up, connection) = Connection::new();
-        let system = Arc::new(Linux::new().expect("this computer"));
+        let system = Arc::new(Linux::new());
         let (bindings, sharing) = shown(system, connection.clone());
         let _showing = bindings.run(other).expect("bindings");
         let viewer = Viewer::<Memory>::new();

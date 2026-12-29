@@ -139,7 +139,10 @@ async fn while_let_in<T>(
 /// passes the bindings with its own as it starts its side, and calls [`Sharing::allow`] once the viewer
 /// may see and use the computer. `connection` is the session's, by which what the viewer holds is released
 /// when it is lost.
-pub fn shown<Y: System>(system: Arc<Y>, connection: Connection) -> (ShownBindings<Y>, Sharing) {
+pub fn shown<Y: System>(
+    system: Arc<Y>,
+    connection: Connection,
+) -> (ShownBindings<Y::Capture>, Sharing) {
     let (sharing, standing) = watch::channel(Standing::Asked);
     let keys = Arc::new(Keys {
         system: system.clone(),
@@ -162,9 +165,8 @@ pub fn shown<Y: System>(system: Arc<Y>, connection: Connection) -> (ShownBinding
     (bindings, sharing)
 }
 
-/// The bindings [`shown`] gives.
-pub type ShownBindings<Y> =
-    remote::shown::Bindings<Grip, (), Option<Arc<Grip>>, (), Showing<<Y as System>::Capture>>;
+/// The bindings [`shown`] gives, for a system that reads its displays through `C`.
+pub type ShownBindings<C> = remote::shown::Bindings<Grip, (), Option<Arc<Grip>>, (), Showing<C>>;
 
 /// Tells the viewer the displays, and each change to them.
 struct Lister {
