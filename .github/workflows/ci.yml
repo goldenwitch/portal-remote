@@ -72,13 +72,14 @@ jobs:
       # Ubuntu's kernel is taken out of its packages, and not installed: that would bring all of its firmware,
       # and make the runner's own start again.
       - name: Install the machines
-        timeout-minutes: 5
+        # Ubuntu's mirror can take minutes over what usually takes seconds.
+        timeout-minutes: 15
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt="sudo -E apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20"
-          $apt update -qq
-          $apt install -y -qq --no-install-recommends \
+          $apt update
+          $apt install -y --no-install-recommends \
               qemu-system-x86 ovmf busybox-static cpio zstd musl-tools
           kernel=$(apt-cache depends linux-image-generic | sed -n 's/.*Depends: linux-image-\([0-9].*\)/\1/p')
           mkdir kernel && cd kernel
