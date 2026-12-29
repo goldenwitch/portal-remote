@@ -6,7 +6,7 @@
 //! `<file>-<display>.ppm` once it stops changing, keeping the picture for the next time. `gone <display>` waits
 //! for a kept picture to end. `text <text>` types it and Enter, `tap <usage>` a key, and `click <display> <x> <y>`
 //! clicks there. `drag <display> <x> <y> <x> <y>` drags with the left button, and `paste <display> <x> <y>` clicks the
-//! right one. `down`, `move` and `up` do the parts of a drag. `press <usage>` and `release <usage>` hold a key down. `stop` ends the sharing.
+//! right one. `lag <display>` measures what shows how late, and what it takes when nothing changes. `down`, `move` and `up` do the parts of a drag. `press <usage>` and `release <usage>` hold a key down. `stop` ends the sharing.
 //!
 //! `bench desktop [<x> <y>]` stands in for a desktop instead: it takes over every display, and draws on each
 //! from its own memory, starting at `x`, `y` of it. It ends once there is a file `/tmp/end`. `bench events` says what
@@ -226,6 +226,7 @@ mod linux {
                     done(&viewer, Input::Button { at, button, down }).await;
                 }
                 "move" => done(&viewer, Input::Move(places(rest).remove(0))).await,
+                "lag" => lag(&viewer, &mut pictures, rest).await,
                 "stop" => {
                     sharing.stop("the bench is over");
                     sharing.released().await;
@@ -234,6 +235,50 @@ mod linux {
             }
             println!("DONE {what}");
         }
+    }
+
+    /// Says how long it takes to show what is typed, and what another program writes on the console, each after nothing
+    /// has changed for a while; and how much of a processor both sides take while nothing does.
+    async fn lag(viewer: &Viewer<Memory>, pictures: &mut HashMap<String, Picture>, display: &str) {
+        let picture = pictures.get_mut(display).expect("a kept picture");
+        let console = std::fs::OpenOptions::new().write(true).open("/dev/tty1");
+        let mut console = console.expect("the console");
+        let mut took = [Vec::new(), Vec::new()];
+        for at in 0..14 {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let before = picture.latest().image;
+            let sent = Instant::now();
+            if at % 2 == 0 {
+                viewer.send(Input::Tap { code: 0x04 }).expect("sent");
+            } else {
+                std::io::Write::write_all(&mut console, b"b").expect("written");
+            }
+            while picture.latest().image == before {
+                assert!(picture.changed().await, "it goes on");
+            }
+            took[at % 2].push(sent.elapsed().as_millis());
+        }
+        took.iter_mut().for_each(|took| took.sort_unstable());
+        let used = || {
+            let stat = std::fs::read_to_string("/proc/self/stat").expect("its own");
+            let numbers: Vec<_> = stat
+                .rsplit(')')
+                .next()
+                .unwrap_or_default()
+                .split(' ')
+                .collect();
+            // In hundredths of a second, as itself and in the kernel.
+            [12, 13]
+                .map(|at| numbers[at].parse::<u32>().expect("a time"))
+                .iter()
+                .sum::<u32>()
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = used();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let idle = f64::from(used() - before) / 5.0;
+        let [typed, written] = took.map(|took| format!("{} ms ({})", took[3], took[6]));
+        println!("LAG typed {typed}, written {written}, idle {idle:.0}% of a processor");
     }
 
     fn usage(text: &str) -> u64 {

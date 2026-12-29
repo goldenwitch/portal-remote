@@ -5,15 +5,16 @@ use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::remote::{self, control, displays, input, picture};
 use crate::{
     Button, Capture, Connection, Display, Held, Image, Input, NoPicture, NotDone, Point, System,
-    cut, reason,
+    cut, processors, reason,
 };
 use contracts_behaviors::Failed;
 use contracts_behaviors::typed::{Answer, Source, stock};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 /// The last usage of a key on USB's keyboard page.
 const LAST_KEY: u64 = 0xe7;
@@ -273,8 +274,8 @@ fn draws<Y: System>(system: &Arc<Y>, standing: &Standings) -> picture::Shown<Sho
                             _one: one,
                             capture,
                             read: Some(Arc::new(first)),
+                            sending: None,
                             sent: None,
-                            queued: VecDeque::new(),
                         });
                         close_once_stopped(&showing, standing, closed);
                         remote::Sized { width, height }.into()
@@ -349,17 +350,60 @@ struct Reader<C> {
     _open: watch::Sender<()>,
     _one: One,
     capture: C,
-    /// What was read and is not queued yet.
+    /// What was read and is not known to differ yet.
     read: Option<Arc<Image>>,
+    /// What is being sent, and what was sent before it.
+    sending: Option<Sending>,
     sent: Option<Arc<Image>>,
-    queued: VecDeque<picture::Drawing>,
+}
+
+/// A picture on its way: the tiles that changed, in the order they are ready.
+struct Sending {
+    now: Arc<Image>,
+    tiles: mpsc::UnboundedReceiver<remote::Tile>,
+    left: usize,
+}
+
+impl Sending {
+    /// Deflates tiles on as many threads as there are processors, for as long as this is kept.
+    fn new(now: Arc<Image>, changed: Vec<(u64, u64)>) -> Self {
+        /// How many tiles are worth a thread, which takes a while to wake.
+        const WORTH: usize = 8;
+        let (send, tiles) = mpsc::unbounded_channel();
+        let left = changed.len();
+        let (changed, next) = (Arc::new(changed), Arc::new(AtomicUsize::new(0)));
+        for _ in 0..processors().min(left.div_ceil(WORTH)) {
+            let (now, changed, next, send) =
+                (now.clone(), changed.clone(), next.clone(), send.clone());
+            tokio::task::spawn_blocking(move || {
+                while let Some(&(x, y)) = changed.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if send.is_closed() {
+                        return;
+                    }
+                    let data = now.tile(x, y);
+                    let _ = send.send(remote::Tile { x, y, data });
+                }
+            });
+        }
+        Self { now, tiles, left }
+    }
 }
 
 impl<C: Capture> Reader<C> {
     /// The next message, once there is one: the display is read until it differs from what was sent. Dropped
     /// part-way, it loses nothing.
     async fn next(&mut self) -> Result<picture::Drawing, NoPicture> {
-        while self.queued.is_empty() {
+        let failed = || NoPicture::Unreadable("it could not be sent".to_owned());
+        loop {
+            if let Some(sending) = &mut self.sending {
+                if sending.left > 0 {
+                    let tile = sending.tiles.recv().await.ok_or_else(failed)?;
+                    sending.left -= 1;
+                    return Ok(tile.into());
+                }
+                self.sent = self.sending.take().map(|sending| sending.now);
+                return Ok(picture::Drawing::Drawn);
+            }
             let now = match &self.read {
                 Some(read) => read.clone(),
                 None => {
@@ -370,41 +414,22 @@ impl<C: Capture> Reader<C> {
             };
             let before = self.sent.clone().filter(|sent| sent.same_size(&now));
             let resized = self.sent.is_some() && before.is_none();
-            // Comparing and deflating a large picture would hold up the session's other tasks. It stops once
-            // no one waits for it.
-            let waiting = Arc::new(());
-            let wanted = Arc::downgrade(&waiting);
-            let tiles = tokio::task::spawn_blocking({
+            // Comparing a large picture would hold up the session's other tasks.
+            let changed = tokio::task::spawn_blocking({
                 let now = now.clone();
-                move || {
-                    now.changed(before.as_deref())
-                        .into_iter()
-                        .take_while(|_| wanted.strong_count() > 0)
-                        .map(|(x, y)| {
-                            let data = now.tile(x, y);
-                            remote::Tile { x, y, data }.into()
-                        })
-                        .collect::<Vec<_>>()
-                }
+                move || now.changed(before.as_deref())
             });
-            let tiles = tiles
-                .await
-                .map_err(|_| NoPicture::Unreadable("it could not be sent".to_owned()))?;
-            drop(waiting);
+            let changed = changed.await.map_err(|_| failed())?;
             self.read = None;
-            if tiles.is_empty() {
+            if changed.is_empty() {
                 continue;
             }
+            let (width, height) = (now.width(), now.height());
+            self.sending = Some(Sending::new(now, changed));
             if resized {
-                let (width, height) = (now.width(), now.height());
-                self.queued
-                    .push_back(remote::Sized { width, height }.into());
+                return Ok(remote::Sized { width, height }.into());
             }
-            self.queued.extend(tiles);
-            self.queued.push_back(picture::Drawing::Drawn);
-            self.sent = Some(now);
         }
-        Ok(self.queued.pop_front().expect("something was read"))
     }
 }
 

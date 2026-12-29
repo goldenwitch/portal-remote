@@ -15,6 +15,8 @@
 //! # }
 //! ```
 
+use std::sync::LazyLock;
+
 mod connection;
 mod image;
 mod input;
@@ -36,6 +38,13 @@ pub use viewer::{
 };
 
 contracts_behaviors::include_contract!(remote);
+
+/// How many threads to share out work between that keeps a processor busy.
+fn processors() -> usize {
+    static PROCESSORS: LazyLock<usize> =
+        LazyLock::new(|| std::thread::available_parallelism().map_or(1, usize::from));
+    *PROCESSORS
+}
 
 /// `text` as far as `most` bytes, cut at a character.
 fn cut(text: &str, most: usize) -> String {
