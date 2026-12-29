@@ -50,7 +50,7 @@ input sent just before the loss can still be done.
   read. An application that wants it again asks again.
 - The viewer MUST give its application only whole pictures, as they are at a `Drawn`.
 - The viewer MUST cancel a `picture` whose `Sized` is empty or more than 33,554,432 pixels, or that has a tile twice before a `Drawn`,
-  lacks one after a `Sized`, or has one that isn't a tile of it.
+  lacks one after a `Sized`, has one that isn't a tile of it, or has a `Sized` before the picture before it is `Drawn`.
 - The shown side reads each display for one `picture` at a time. Another of the same display waits until that one ends.
 
 The viewer MUST tell its application that a picture is out of date until its first `Drawn`, and from when its conversation ends. It keeps

@@ -97,7 +97,7 @@ fn tile_at(x: u64, y: u64) -> picture::Drawing {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_picture_that_lacks_a_tile_or_has_one_twice_is_refused() {
+async fn a_picture_that_lacks_tiles_or_has_one_twice_is_refused() {
     let lacks = || stock::list([tile_at(0, 0)], picture::Drawing::Drawn);
     assert_eq!(within(ending(lacks)).await.image, None);
     let twice = || {
@@ -105,6 +105,17 @@ async fn a_picture_that_lacks_a_tile_or_has_one_twice_is_refused() {
         stock::list(tiles, picture::Drawing::Drawn)
     };
     assert_eq!(within(ending(twice)).await.image, None);
+    // Else it could start one after another, and have the viewer work on them all.
+    let another = || {
+        let (width, height) = (128, 128);
+        let tiles = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, y)| tile_at(x, y));
+        let sized = remote::Sized { width, height }.into();
+        stock::list(
+            [tile_at(0, 0), sized].into_iter().chain(tiles),
+            picture::Drawing::Drawn,
+        )
+    };
+    assert_eq!(within(ending(another)).await.image, None);
 }
 
 /// A viewer of a computer that lets it take control, and then says what `controlling` does.

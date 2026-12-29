@@ -258,9 +258,9 @@ impl<S: Session> Both<S> {
         for _ in 0..times {
             let mut shows = self.screen.scrolled(0);
             for by in 1..4 {
+                tokio::time::sleep(FRAME).await;
                 shows = self.screen.scrolled(by * CELL.1);
                 self.screen.show(shows.clone());
-                tokio::time::sleep(FRAME).await;
             }
             let last = self.screen.last();
             self.until(picture, last).await;

@@ -142,11 +142,6 @@ impl Cards {
             .collect()
     }
 
-    /// Closes every card, as where no one looks at one.
-    pub fn let_go(&self) {
-        self.0.lock().expect("nothing panics holding it").clear();
-    }
-
     /// The cards that are open.
     pub fn open(&self) -> Vec<Arc<Card>> {
         let kept = self.0.lock().expect("nothing panics holding it");

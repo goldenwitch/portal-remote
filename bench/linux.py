@@ -394,7 +394,7 @@ class Machine:
                 self.lag = next(line[4:] for line in said if line.startswith('LAG'))
                 # The kernel tells of what another program writes. It would else be seen only once in a while.
                 typed, written = (int(ms) for ms in re.findall(r'(\d+) ms', self.lag))
-                self.check(written < typed + 250, f'what another program wrote was shown late: {self.lag}')
+                self.check(written < typed + 100, f'what another program wrote was shown late: {self.lag}')
                 self.ask('text ', 'DONE text')
                 self.use(lit)
                 self.ask('scroll')
@@ -430,6 +430,8 @@ class Machine:
 def run(name, folder, built):
     machine = Machine(name, folder, *built)
     machine.run()
+    with open(machine.said.name) as said:
+        machine.last = [line.strip()[:120] for line in said][-60:]
     return machine
 
 
@@ -454,6 +456,8 @@ def main():
         print(f'{"FAILED" if machine.failed else "ok":7}{machine.name}{lag}')
         for what in machine.failed:
             print(f'       {what}')
+        if machine.failed:
+            print('       It last said:', *machine.last, sep='\n         ')
     print(f'in {time.monotonic() - began:.0f} seconds')
     sys.exit(any(machine.failed for machine in machines))
 
