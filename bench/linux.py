@@ -31,10 +31,14 @@ SECONDS = 90
 class Kind:
     """A machine: its graphics cards, the drivers its image has, and what the viewer is to be told of it."""
 
-    def __init__(self, cards, drivers=(), uefi=False, displays=1, hidden=0, old=False, draws=''):
+    def __init__(self, cards, drivers=(), uefi=False, displays=1, dark=0, hidden=0, old=False, draws='', slow=False):
         self.cards, self.drivers, self.uefi = cards, drivers, uefi
         # How many displays can be seen, and how many cards are told of that can't be.
         self.displays, self.hidden = displays, hidden
+        # How many of the displays show nothing until a desktop has started.
+        self.dark = dark
+        # Whether its desktop shows nothing for a while before it ends, or ends at once, as if it failed.
+        self.slow = slow
         # Whether its driver is of the old kind, which no program can take the display over from.
         self.old = old
         # Where in its memory the stand-in for a desktop draws.
@@ -43,12 +47,12 @@ class Kind:
 
 MACHINES = {
     'bochs': Kind(['VGA'], ['bochs']),
-    'virtio, from the middle of its memory': Kind(['virtio-vga'], ['virtio-gpu'], draws='64 32'),
+    'virtio, from the middle of its memory': Kind(['virtio-vga'], ['virtio-gpu'], draws='64 32', slow=True),
     'cirrus, in 16 bits': Kind(['cirrus-vga'], ['cirrus']),
     'cirrus, with a driver of the old kind': Kind(['cirrus-vga'], ['cirrusfb+mode_option=640x480-16@60'], old=True),
-    'two cards': Kind(['VGA', 'bochs-display,id=second'], ['bochs'], displays=2),
+    'two cards': Kind(['VGA', 'bochs-display,id=second'], ['bochs'], displays=2, dark=1, slow=True),
     'two cards, one with no driver': Kind(['VGA', 'virtio-gpu-pci,id=second'], ['bochs'], hidden=1),
-    'uefi, no driver for its card': Kind(['VGA'], uefi=True),
+    'uefi, no driver for its card': Kind(['VGA'], uefi=True, slow=True),
     'no uefi, no driver': Kind(['VGA'], displays=0, hidden=1),
     'no graphics': Kind([], displays=0),
 }
@@ -66,7 +70,9 @@ mkfifo /asked
 while read -r line; do
   case $line in
     desktop*) bench $line & desktop=$! ;;
-    close) kill $desktop; echo "DONE close" ;;
+    fail) kill $desktop; echo "DONE fail" ;;
+    end) touch /tmp/end; echo "DONE end" ;;
+    debian) bench debian ;;
     unplug*) for card in /sys/class/drm/card*-${line#unplug }; do echo off >$card/status; done; echo "DONE unplug" ;;
     events) bench events & ;;
     scroll) seq 200 >/dev/tty1; echo "DONE scroll" ;;
@@ -93,7 +99,7 @@ def image(folder):
     shutil.copy(f'{REPO}/target/{TARGET}/release/examples/bench', f'{root}/bin/bench')
     orders = {}
     release = kernel.split('vmlinuz-')[1]
-    for driver in sorted({driver for kind in MACHINES.values() for driver in kind.drivers}):
+    for driver in sorted({driver for kind in MACHINES.values() for driver in kind.drivers} | {'input-leds'}):
         order = orders[driver] = []
         name, _, option = driver.partition('+')
         ask = ['modprobe', '-S', release, '--show-depends', name]
@@ -124,7 +130,7 @@ class Machine:
         self.kind = kind = MACHINES[name]
         self.folder = f'{folder}/{re.sub("[^a-z0-9]+", "-", name)}'
         os.makedirs(self.folder)
-        modules = [module for driver in kind.drivers for module in orders[driver]]
+        modules = [module for driver in (*kind.drivers, 'input-leds') for module in orders[driver]]
         loads = f'modules={",".join(modules)}' if modules else ''
         accelerated = ['-accel', 'kvm', '-cpu', 'host'] if os.access('/dev/kvm', os.W_OK) else ['-accel', 'tcg']
         command = [
@@ -237,7 +243,7 @@ class Machine:
         typed = next(line for line in heard if line.startswith('TYPED'))
         self.check(typed == f'TYPED {arrives or text}', f'{text!r} arrived as {typed!r}')
 
-    def use(self):
+    def use(self, lit):
         """Checks what a keyboard and a pointer do."""
         self.ask('events', 'LISTENING')
         self.type('Hello, world! {[~$]}')
@@ -248,11 +254,20 @@ class Machine:
         self.ask('tap 57')
         self.type('Caps LOCK')
         self.ask('tap 57')
+        # The same, by a layout that locks the letters in another way.
+        self.ask('debian')
+        self.type('Caps LOCK')
+        self.ask('tap 57')
+        self.type('Caps LOCK "1"')
+        self.ask('tap 57')
         # A key that is held types once: the viewer sends each repeat.
         self.ask('press 4')
         time.sleep(1)
         self.ask('release 4')
         self.type('.', arrives='a.')
+        self.ask('press 4')
+        self.type('banana', arrives='abanana')
+        self.ask('release 4')
         # Text that can't all be typed isn't typed at all.
         told = ' '.join(self.ask('text rm /é/old'))
         self.check('NOT DONE' in told and 'é' in told, f'it was told {told!r} of text with no key for é')
@@ -261,8 +276,14 @@ class Machine:
         on = ' '.join(self.ask(f'click {display} 0 0'))
         off = ' '.join(self.ask(f'click {display} 9999 0'))
         # With two displays, where they lie isn't known, and a click could land on the other.
-        clicks = 1 if self.kind.displays == 1 else 0
+        clicks = 1 if lit == 1 else 0
         self.check((on + off).count('BTN_LEFT, 1') == clicks, 'a click was made that should not be, or not made')
+        # The person there may have moved the pointer since, so a click in the same place puts it there again.
+        self.ask(f'click {display} 100 100')
+        time.sleep(0.5)
+        again = ' '.join(self.ask(f'click {display} 100 100') + self.ask('text pointer'))
+        placed = again.rsplit('BTN_LEFT, 1', 1)[0].rsplit('BTN_LEFT, 0', 1)[-1]
+        self.check(not clicks or 'ABS_X' in placed and 'ABS_Y' in placed, 'a second click was made wherever it was')
         self.check('NOT DONE' in off, 'a click past the edge was said to be made')
         self.check(('NOT DONE' in on) == (clicks == 0), 'what became of a click was not said')
 
@@ -274,11 +295,12 @@ class Machine:
     def run(self):
         try:
             self.until('READY')
-            self.see('console')
+            lit = self.kind.displays - self.kind.dark
+            self.see('console', lit)
             if self.kind.displays:
-                self.use()
+                self.use(lit)
                 self.ask('scroll')
-                typed = self.see('scrolled')
+                typed = self.see('scrolled', lit)
             if self.kind.old:
                 # Some consoles scroll by moving where what is shown starts in the device's memory.
                 panned = self.ask('pan')
@@ -289,8 +311,10 @@ class Machine:
                 self.ask(f'desktop {self.kind.draws}'.strip(), 'DESKTOP')
                 self.see('desktop')
                 # The kernel puts the console back, as it would if a desktop failed.
-                self.ask('close')
-                time.sleep(4)
+                self.ask('end' if self.kind.slow else 'fail')
+                patience = time.monotonic() + 20
+                while self.monitor('after')[0] != typed[0] and time.monotonic() < patience:
+                    time.sleep(0.5)
                 self.check(self.see('after')[0] == typed[0], 'the console did not come back')
                 display = self.first()
                 self.ask(f'unplug {display}')

@@ -6,10 +6,13 @@
 //!
 //! - **KMS** (`kms.rs`) reads what a graphics driver is showing, whichever program drew it, with its layout.
 //!   A computer that started by UEFI has a driver for this even where none knows its graphics card.
-//! - **A framebuffer device** (`fbdev.rs`) is all there is of a display whose driver has no KMS. Of one that
-//!   has, it is the text console's own memory, and is read only where the driver's can't be and while the
-//!   console is what is shown: a program that takes the display over draws elsewhere, and the device goes on
-//!   giving the console that no one sees.
+//! - **A framebuffer device** (`fbdev.rs`) is all there is of a display whose driver has no KMS. Of one that has,
+//!   it is the text console's own memory, and is read where the driver's can't be. Either way it is read only
+//!   while the console is what is shown: a program that takes the display over can draw elsewhere, and the device
+//!   goes on giving the console that no one sees.
+//!
+//! Text is typed on the console only. A desktop has a keyboard layout of its own, which it doesn't tell, so text
+//! could come out as something else, and is refused. Keys can be pressed there.
 
 mod fbdev;
 mod keys;
@@ -82,6 +85,8 @@ impl Linux {
 struct Screens {
     cards: kms::Cards,
     displays: watch::Sender<Vec<Display>>,
+    /// The pictures that the console was last seen on.
+    console: Mutex<Vec<(u64, u32)>>,
     /// How the pointer is put on each display that it can be, by the display's name.
     aims: Mutex<HashMap<String, Aim>>,
     /// The layouts a person has corrected, by the display's name.
@@ -95,21 +100,21 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Screens {
     /// Finds the displays there are, each once.
     fn look(&self) {
-        let mut found = Vec::new();
+        let (mut found, mut others) = (Vec::new(), Vec::new());
         // The hardware that something shows displays of.
         let mut hardware = Vec::new();
-        for card in self.cards.all() {
-            hardware.extend(card.hardware.clone());
-            let displays = card.displays();
-            if !displays.is_empty() {
-                let something = displays.iter().any(|found| found.display.size.is_ok());
-                if self.cards.is_back(&card, something) {
-                    fbdev::draw_console();
-                }
+        for seen in self.cards.look() {
+            if seen.is_back {
+                fbdev::draw_console();
             }
-            found.extend(displays);
+            hardware.extend(seen.hardware);
+            found.extend(seen.card.iter().flat_map(|card| card.displays()));
+            others.extend(seen.dark);
         }
-        let mut others = Vec::new();
+        if fbdev::console_is_shown() {
+            let pictures = found.iter().filter_map(|found| Some(found.place?.picture));
+            *locked(&self.console) = pictures.collect();
+        }
         for device in fbdev::devices() {
             hardware.extend(device.hardware().map(Path::to_owned));
             // One of a card's is the card's display again.
@@ -133,10 +138,16 @@ impl Screens {
 
     /// What `display` shows, by the first way that can read it.
     fn read(&self, display: &str) -> Result<Raw, NotRead> {
-        if let Some(card) = self.cards.all().iter().find(|card| card.has(display)) {
-            return card.read(display).or_else(|not| match &not {
+        let text = fbdev::console_is_shown();
+        if let Some(card) = self.cards.open().iter().find(|card| card.has(display)) {
+            let console = if text {
+                Vec::new()
+            } else {
+                locked(&self.console).clone()
+            };
+            return card.read(display, &console).or_else(|not| match &not {
                 // The console is on the card's only display, whose memory can't be read.
-                NotRead::Unreadable { alone: true, .. } if fbdev::console_is_shown() => {
+                NotRead::Unreadable { alone: true, .. } if text => {
                     let hardware = card.hardware.as_deref();
                     let console = fbdev::devices().into_iter().find(|fb| fb.is_of(hardware));
                     console.and_then(|fb| fb.read(None).ok()).ok_or(not)
@@ -144,7 +155,13 @@ impl Screens {
                 _ => Err(not),
             });
         }
+        if self.cards.is_plugged_in(display) {
+            return Err(NotRead::Nothing);
+        }
         let device = own_device(display).ok_or(NotRead::Unplugged)?;
+        if !text {
+            return Err(NotRead::Elsewhere);
+        }
         let corrected = locked(&self.corrected).get(display).cloned();
         let read = device.read(corrected.as_ref());
         read.map_err(|why| NotRead::Unreadable { why, alone: true })
@@ -293,6 +310,11 @@ impl Capture for Reading {
                     self.nothing = 0;
                     if let Some((now, image)) = now {
                         let image = image?;
+                        if !matches!(&self.last, Last::Shown(last) if last.is_as_large_as(&now)) {
+                            // The pointer is put on it by its size, so that has to be known as the picture is.
+                            let screens = self.screens.clone();
+                            blocking(move || screens.look()).await?;
+                        }
                         self.last = Last::Shown(now);
                         return Ok(image);
                     }
@@ -312,6 +334,14 @@ impl Capture for Reading {
                     self.last = Last::Nothing;
                     if let Some(black) = Image::black(width, height) {
                         return Ok(black);
+                    }
+                }
+                Err(NotRead::Elsewhere) => {
+                    self.nothing += 1;
+                    if self.nothing >= MOMENT {
+                        return Err(
+                            "a program shows something that can't be seen from here".to_owned()
+                        );
                     }
                 }
                 Err(NotRead::Unplugged) => {

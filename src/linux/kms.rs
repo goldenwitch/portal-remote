@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::DirEntryExt;
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirEntryExt, FileExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -45,8 +46,11 @@ pub struct Card {
     /// The number of its file, which is another card's once this one has gone.
     number: u64,
     file: File,
-    /// Whether its driver is one of [`PLAIN`].
+    /// Whether a picture its driver says nothing of is in plain rows, and whether one it says is, is.
     plain: bool,
+    honest: bool,
+    /// Whether its driver is one of [`FIRMWARE`].
+    pub is_firmware: bool,
     /// The hardware it is, in `/sys`.
     pub hardware: Option<PathBuf>,
 }
@@ -59,27 +63,45 @@ impl AsFd for Card {
 impl drm::Device for Card {}
 impl drm::control::Device for Card {}
 
-/// The graphics cards, each opened once and kept. The first program to open a card owns what it shows until it
-/// lets go, so a card opened again and again would now and then be in the way of a desktop that is starting.
+/// The drivers that are for whatever screen the firmware set up, and not for a card.
+const FIRMWARE: [&str; 3] = ["efidrm", "simpledrm", "vesadrm"];
+
+/// The graphics cards that show something, each open for as long as it does.
+///
+/// The first program to open a card owns what it shows until it lets go, so one opened again and again would now
+/// and then be in the way of a desktop that is starting. And the kernel puts the console back on a card when the
+/// last program closes it, as when a desktop has ended, so one that is dark is not kept open. A card with nothing
+/// to show is not even asked: that would keep one that saves power from sleeping.
 #[derive(Default)]
-pub struct Cards(Mutex<HashMap<(String, u64), Kept>>);
+pub struct Cards(Mutex<HashMap<At, Kept>>);
+
+/// Which card it is: its name, and the number of its file, which another card with the name wouldn't have.
+type At = (String, u64);
 
 struct Kept {
-    /// None from when it is let go of until it is opened again.
+    /// Open while it shows something.
     card: Option<Arc<Card>>,
-    /// Whether it has shown anything since it was found or last let go of.
+    /// Whether it has shown something before.
     shown: bool,
-    /// Set from when it is let go of, having gone dark, until it shows something: whether it had shown anything
-    /// before.
-    let_go: Option<bool>,
+}
+
+/// A card, as it was looked for.
+pub struct Seen {
+    /// Open, if it shows something.
+    pub card: Option<Arc<Card>>,
+    /// Whether it shows something again, having gone dark.
+    pub is_back: bool,
+    /// The hardware it is, in `/sys`.
+    pub hardware: Option<PathBuf>,
+    /// The displays plugged in to it that it shows nothing on.
+    pub dark: Vec<Display>,
 }
 
 impl Cards {
-    /// Every card there is now.
-    pub fn all(&self) -> Vec<Arc<Card>> {
+    /// Looks at every card there is, and opens or closes each by whether it shows anything.
+    pub fn look(&self) -> Vec<Seen> {
         let entries = fs::read_dir("/dev/dri").into_iter().flatten().flatten();
-        // A card that has gone can leave its name to another, whose file is a new one.
-        let mut now: Vec<_> = entries
+        let mut now: Vec<At> = entries
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
                 name.starts_with("card").then_some((name, entry.ino()))
@@ -88,39 +110,94 @@ impl Cards {
         now.sort();
         let mut kept = self.0.lock().expect("nothing panics holding it");
         kept.retain(|card, _| now.contains(card));
-        let mut cards = Vec::new();
-        for at in now {
-            let kept = kept.entry(at.clone()).or_insert(Kept {
-                card: None,
-                shown: false,
-                let_go: None,
-            });
-            if kept.card.is_none() {
-                kept.card = Card::open(&at.0, at.1).map(Arc::new);
-            }
-            cards.extend(kept.card.clone());
-        }
-        cards
+        now.into_iter()
+            .map(|at| {
+                let sockets = sockets(&at.0);
+                let hardware = super::fbdev::hardware(&Path::new(CLASS).join(&at.0));
+                let kept = kept.entry(at.clone()).or_insert(Kept {
+                    card: None,
+                    shown: false,
+                });
+                let mut is_back = false;
+                if !sockets.iter().any(|socket| socket.lit) {
+                    kept.card = None;
+                } else if kept.card.is_none() {
+                    kept.card = Card::open(&at.0, at.1, hardware.clone()).map(Arc::new);
+                    is_back = kept.card.is_some() && std::mem::replace(&mut kept.shown, true);
+                }
+                let dark = sockets.into_iter().filter(|socket| !socket.lit);
+                Seen {
+                    card: kept.card.clone(),
+                    is_back,
+                    hardware,
+                    dark: dark.map(|socket| socket.dark(&at.0)).collect(),
+                }
+            })
+            .collect()
     }
 
-    /// Notes whether a card shows anything on the displays plugged in to it. One that has gone dark is let go
-    /// of, once: the kernel puts the console back on a card when the last program closes it, as when a desktop
-    /// has failed, and this program would keep it from doing so. True once it is back.
-    pub fn is_back(&self, card: &Card, shows: bool) -> bool {
-        let mut kept = self.0.lock().expect("nothing panics holding it");
-        let Some(kept) = kept.get_mut(&(card.name.clone(), card.number)) else {
-            return false;
-        };
-        if shows {
-            kept.shown = true;
-            return kept.let_go.take().is_some_and(|had_shown| had_shown);
-        }
-        if kept.let_go.is_none() {
-            kept.card = None;
-            kept.let_go = Some(std::mem::take(&mut kept.shown));
-        }
-        false
+    /// The cards that are open.
+    pub fn open(&self) -> Vec<Arc<Card>> {
+        let kept = self.0.lock().expect("nothing panics holding it");
+        kept.values().filter_map(|kept| kept.card.clone()).collect()
     }
+
+    /// Whether a display is plugged in to any card, whether or not anything is shown on it.
+    pub fn is_plugged_in(&self, display: &str) -> bool {
+        let kept = self.0.lock().expect("nothing panics holding it");
+        let mut sockets = kept.keys().flat_map(|at| sockets(&at.0));
+        sockets.any(|socket| socket.name == display)
+    }
+}
+
+/// Where a display is plugged in to a card, as `/sys` says without the card being asked.
+struct Socket {
+    name: String,
+    /// Whether the card shows something there.
+    lit: bool,
+}
+
+/// The sockets of a card that have a display in them, or that may and are lit.
+fn sockets(card: &str) -> Vec<Socket> {
+    let entries = fs::read_dir(CLASS).into_iter().flatten().flatten();
+    let mut sockets: Vec<_> = entries
+        .filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            let name = file.strip_prefix(card)?.strip_prefix('-')?.to_owned();
+            let says = |what: &str| fs::read_to_string(entry.path().join(what)).ok();
+            let lit = says("enabled")?.trim() == "enabled";
+            let plugged_in = match says("status")?.trim() {
+                "connected" => true,
+                // An old monitor can't always be told from none.
+                "unknown" => lit,
+                _ => false,
+            };
+            plugged_in.then_some(Socket { name, lit })
+        })
+        .collect();
+    sockets.sort_by(|one, other| one.name.cmp(&other.name));
+    sockets
+}
+
+impl Socket {
+    fn dark(self, card: &str) -> Display {
+        Display {
+            label: label(card, &self.name),
+            size: Err("it is plugged in, and the computer shows nothing on it".to_owned()),
+            name: self.name,
+        }
+    }
+}
+
+/// What a person knows a display by: its model, as it says itself, or else where it is plugged in.
+fn label(card: &str, socket: &str) -> String {
+    let edid = fs::read(
+        Path::new(CLASS)
+            .join(format!("{card}-{socket}"))
+            .join("edid"),
+    );
+    let model = edid.ok().and_then(|edid| model(&edid));
+    model.unwrap_or_else(|| socket.to_owned())
 }
 
 /// A display that is plugged in, and what drives it, if anything does.
@@ -146,7 +223,7 @@ pub struct Place {
 }
 
 impl Card {
-    fn open(name: &str, number: u64) -> Option<Self> {
+    fn open(name: &str, number: u64, hardware: Option<PathBuf>) -> Option<Self> {
         let path = Path::new("/dev/dri").join(name);
         let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
         let mut card = Self {
@@ -154,14 +231,37 @@ impl Card {
             number,
             file,
             plain: false,
-            hardware: super::fbdev::hardware(&Path::new(CLASS).join(name)),
+            honest: false,
+            is_firmware: false,
+            hardware,
         };
         let _ = card.release_master_lock();
-        card.plain = card.get_driver().is_ok_and(|driver| {
-            let name = driver.name().to_string_lossy();
-            PLAIN.iter().any(|plain| *plain == name)
-        });
+        if let Ok(driver) = card.get_driver() {
+            let driver = driver.name().to_string_lossy().into_owned();
+            let driver = driver.as_str();
+            // One that draws on the computer that this one runs on keeps its pictures there.
+            card.plain =
+                PLAIN.contains(&driver) && !(driver == "virtio_gpu" && card.draws_elsewhere());
+            // Nouveau says that a picture is in plain rows where it only wasn't told otherwise.
+            card.honest = driver != "nouveau";
+            card.is_firmware = FIRMWARE.contains(&driver);
+        }
         Some(card)
+    }
+
+    /// Whether a virtual machine's card has its drawing done by the computer the machine runs on.
+    fn draws_elsewhere(&self) -> bool {
+        /// `DRM_IOCTL_VIRTGPU_GETPARAM`, and `VIRTGPU_PARAM_3D_FEATURES`, from the kernel's
+        /// `drm/virtgpu_drm.h`.
+        const GET: libc::Ioctl = 0xc010_6443_u32 as libc::Ioctl;
+        const DRAWS: u64 = 1;
+        let mut draws: libc::c_int = 0;
+        let mut ask = [DRAWS, (&raw mut draws) as u64];
+        // SAFETY: the kernel reads the two numbers, and writes one int where the second says, all of which outlive
+        // the call.
+        #[allow(unsafe_code)]
+        let asked = unsafe { libc::ioctl(self.file.as_raw_fd(), GET, ask.as_mut_ptr()) };
+        asked != 0 || draws != 0
     }
 
     fn connected(&self) -> Vec<Connected> {
@@ -171,7 +271,11 @@ impl Card {
         let connectors = resources.connectors().iter();
         connectors
             .filter_map(|handle| self.get_connector(*handle, false).ok())
-            .filter(|connector| connector.state() == connector::State::Connected)
+            .filter(|connector| match connector.state() {
+                connector::State::Connected => true,
+                connector::State::Unknown => connector.current_encoder().is_some(),
+                connector::State::Disconnected => false,
+            })
             .map(|connector| Connected {
                 name: name_of(&connector),
                 crtc: connector
@@ -182,30 +286,25 @@ impl Card {
             .collect()
     }
 
-    /// The displays plugged in to it.
+    /// The displays it shows something on.
     pub fn displays(&self) -> Vec<Found> {
         let displays = self.connected().into_iter();
         displays
-            .map(|Connected { name, crtc }| {
-                let shown = crtc.and_then(|crtc| Some((crtc.mode()?, crtc, crtc.framebuffer()?)));
-                Found {
-                    place: shown.and_then(|(_, crtc, picture)| {
-                        Some(Place {
-                            picture: (self.number, picture.into()),
-                            whole: self.size_of(picture)?,
-                            at: crtc.position(),
-                        })
+            .filter_map(|Connected { name, crtc }| {
+                let crtc = crtc?;
+                let (mode, picture) = (crtc.mode()?, crtc.framebuffer()?);
+                Some(Found {
+                    place: Some(Place {
+                        picture: (self.number, picture.into()),
+                        whole: self.size_of(picture)?,
+                        at: crtc.position(),
                     }),
                     display: Display {
-                        label: self.model(&name).unwrap_or_else(|| name.clone()),
-                        size: shown
-                            .map(|(mode, ..)| (mode.size().0.into(), mode.size().1.into()))
-                            .ok_or_else(|| {
-                                "it is plugged in, and the computer shows nothing on it".to_owned()
-                            }),
+                        label: label(&self.name, &name),
+                        size: Ok((mode.size().0.into(), mode.size().1.into())),
                         name,
                     },
-                }
+                })
             })
             .collect()
     }
@@ -219,19 +318,15 @@ impl Card {
         Some(shown.size())
     }
 
-    /// The model of the display on a connector, as the display says.
-    fn model(&self, connector: &str) -> Option<String> {
-        let class = Path::new(CLASS).join(format!("{}-{connector}", self.name));
-        model(&fs::read(class.join("edid")).ok()?)
-    }
-
     /// Whether a display with this name is plugged in to it.
     pub fn has(&self, display: &str) -> bool {
         self.connected().iter().any(|it| it.name == display)
     }
 
     /// What the display with this name shows.
-    pub fn read(&self, display: &str) -> Result<Raw, NotRead> {
+    ///
+    /// `console` is the pictures that the console was last seen on, where a program has taken the card over since.
+    pub fn read(&self, display: &str, console: &[(u64, u32)]) -> Result<Raw, NotRead> {
         let mut connected = self.connected();
         let alone = connected.len() == 1;
         let found = connected.iter().position(|it| it.name == display);
@@ -239,6 +334,9 @@ impl Card {
         let crtc = crtc.ok_or(NotRead::Nothing)?;
         let shown = crtc.framebuffer().ok_or(NotRead::Nothing)?;
         let (width, height) = crtc.mode().ok_or(NotRead::Nothing)?.size();
+        if self.is_firmware && console.contains(&(self.number, shown.into())) {
+            return Err(NotRead::Elsewhere);
+        }
         // Where the display is in the memory, which can hold several side by side.
         let (left, top) = crtc.position();
         let shown = match self.get_planar_framebuffer(shown) {
@@ -275,9 +373,9 @@ impl Card {
         let format = Format::of_letters(letters)
             .ok_or_else(|| format!("its format is {}", shown.pixel_format()))?;
         match shown.modifier() {
-            Some(DrmModifier::Linear) => {}
+            Some(DrmModifier::Linear) if self.honest => {}
             None | Some(DrmModifier::Invalid) if self.plain => {}
-            None | Some(DrmModifier::Invalid) => {
+            None | Some(DrmModifier::Invalid | DrmModifier::Linear) => {
                 return Err("the graphics driver doesn't say how it is laid out".to_owned());
             }
             Some(other) => return Err(format!("it is laid out as {other:?}")),
@@ -309,6 +407,9 @@ pub enum NotRead {
     Unplugged,
     /// Nothing is shown on it, as for a moment while a desktop starts.
     Nothing,
+    /// A program has taken the console over, and what can be read is still the console's. It may be about to show
+    /// something here, or show it by another driver, where it can't be seen from here.
+    Elsewhere,
     /// What it shows can't be read, and whether it is its card's only display.
     Unreadable { why: String, alone: bool },
 }
@@ -356,13 +457,27 @@ fn copy(memory: &OwnedFd, first: usize, length: usize) -> std::io::Result<Vec<u8
             libc::ioctl(memory.as_raw_fd(), SYNC, &raw const flags)
         };
     };
-    // SAFETY: the memory is only read, and copied before anything looks at it. The card may be drawing
-    // meanwhile, which can only leave part of two pictures in the copy.
+    // SAFETY: the memory is only read, by the kernel. The card may be drawing meanwhile, which can only leave part
+    // of two pictures in the copy.
     #[allow(unsafe_code)]
     let map = unsafe { MmapOptions::new().len(first + length).map(memory) }?;
+    // SAFETY: the name is a C string, and what is given back is a new file of this program's.
+    #[allow(unsafe_code)]
+    let mut file = unsafe {
+        let file = libc::memfd_create(c"display".as_ptr(), libc::MFD_CLOEXEC);
+        if file < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        File::from_raw_fd(file)
+    };
+    // Written to a file and read back, since the kernel answers with an error where the memory can't be reached,
+    // and this program would be ended for reaching for it.
     sync(READ);
-    let bytes = map[first..].to_vec();
+    let written = file.write_all(&map[first..]);
     sync(READ | END);
+    written?;
+    let mut bytes = vec![0; length];
+    file.read_exact_at(&mut bytes, 0)?;
     Ok(bytes)
 }
 

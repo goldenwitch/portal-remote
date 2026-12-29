@@ -8,7 +8,8 @@
 //! clicks there. `press <usage>` and `release <usage>` hold a key down, as another user. `stop` ends the sharing.
 //!
 //! `bench desktop [<x> <y>]` stands in for a desktop instead: it takes over every display, and draws on each
-//! from its own memory, starting at `x`, `y` of it. `bench events` says what the pointer does.
+//! from its own memory, starting at `x`, `y` of it. It ends once there is a file `/tmp/end`. `bench events` says what
+//! the pointer does, and `bench debian` gives the console a layout like Debian's.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {}
@@ -19,8 +20,42 @@ async fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("desktop") => desktop::run(),
         Some("events") => events(),
+        Some("debian") => debian(),
         _ => linux::run().await,
     }
+}
+
+/// Gives the console what Debian's layouts for many languages have: a Caps Lock key that locks left Control, and a
+/// table of letters for that. The kernel's own has neither.
+#[cfg(target_os = "linux")]
+fn debian() {
+    use std::os::fd::AsRawFd;
+    /// `KDGKBENT` and `KDSKBENT`, from `linux/kd.h`, and `K_CTRLLLOCK`, from `linux/keyboard.h`.
+    const GET: libc::Ioctl = 0x4b46;
+    const SET: libc::Ioctl = 0x4b47;
+    const LOCK: u16 = 0x0a06;
+    let console = std::fs::File::open("/dev/tty0").expect("the console");
+    let entry = |ask, table: u8, key: u8, value: u16| {
+        let value = value.to_le_bytes();
+        let mut entry = [table, key, value[0], value[1]];
+        #[allow(unsafe_code)] // SAFETY: a `kbentry` is these four bytes, which outlive the call.
+        let asked = unsafe { libc::ioctl(console.as_raw_fd(), ask, entry.as_mut_ptr()) };
+        assert_eq!(asked, 0, "table {table}, key {key}");
+        u16::from_le_bytes([entry[2], entry[3]])
+    };
+    for table in [0, 1] {
+        for key in 1..128 {
+            // A letter comes from the other table with the lock on, and the rest from its own.
+            let is_letter = entry(GET, table, key, 0) >> 8 == 11;
+            let value = entry(GET, table ^ u8::from(is_letter), key, 0);
+            entry(SET, table | 64, key, value);
+            let own = entry(GET, table, key, 0);
+            entry(SET, table, key, own & if is_letter { 0xff } else { 0xffff });
+        }
+        entry(SET, table, 58, LOCK);
+        entry(SET, table | 64, 58, LOCK);
+    }
+    println!("DONE debian");
 }
 
 /// Says each thing the pointer does, as the computer's programs are told it.
@@ -77,9 +112,16 @@ mod desktop {
             showing.push(card);
         }
         println!("DESKTOP");
-        loop {
-            std::thread::park();
+        // Told to end, it shows nothing for a while before it does, as a desktop that is slow to end.
+        while !std::path::Path::new("/tmp/end").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        for card in &showing {
+            for crtc in card.resource_handles().expect("displays").crtcs() {
+                let _ = card.set_crtc(*crtc, None, (0, 0), &[], None);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(4));
     }
 
     /// Draws on a card's display.

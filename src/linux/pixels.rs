@@ -116,6 +116,10 @@ impl Raw {
         stride.checked_mul(height - 1)?.checked_add(row)
     }
 
+    pub fn is_as_large_as(&self, other: &Self) -> bool {
+        (self.width, self.height) == (other.width, other.height)
+    }
+
     /// The picture it is.
     pub fn image(&self) -> Result<Image, String> {
         let row = self.width * self.format.bytes();

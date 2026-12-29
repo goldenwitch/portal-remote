@@ -26,6 +26,7 @@ const NOTCH: i64 = 120;
 pub struct Hands {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
+    lock: keys::Lock,
     /// The keys that are down.
     held: BTreeSet<u16>,
     /// How far the wheel has turned that does not make a notch yet, across and along.
@@ -68,6 +69,7 @@ impl Hands {
             Ok(Self {
                 keyboard,
                 pointer,
+                lock: keys::Lock::default(),
                 held: BTreeSet::new(),
                 turned: [0; 2],
             })
@@ -101,7 +103,7 @@ impl Hands {
             }
             Input::Tap { code } => self.tap(&[], known(code)?).map_err(gone)?,
             Input::Text(text) => self.type_text(&text).await?,
-            Input::Move(at) => self.pointer.emit(&place(&at)?).map_err(gone)?,
+            Input::Move(at) => self.put(place(&at)?)?,
             Input::Button { at, button, down } => {
                 let place = match place(&at) {
                     Ok(place) => Some(place),
@@ -109,44 +111,66 @@ impl Hands {
                     // A button that is let go is let go wherever it is.
                     Err(_) => None,
                 };
+                if let Some(place) = place {
+                    self.put(place)?;
+                }
                 let pressed = press(code(button).code(), down);
-                let events: Vec<_> = place.into_iter().flatten().chain([pressed]).collect();
-                self.pointer.emit(&events).map_err(gone)?;
+                self.pointer.emit(&[pressed]).map_err(gone)?;
             }
             Input::Scroll { at, across, along } => {
-                let place = place(&at)?.into_iter();
-                let events: Vec<_> = place.chain(self.turn(across, along)).collect();
-                self.pointer.emit(&events).map_err(gone)?;
+                self.put(place(&at)?)?;
+                let turned = self.turn(across, along);
+                self.pointer.emit(&turned).map_err(gone)?;
             }
         }
         Ok(())
     }
 
+    /// Puts the pointer somewhere.
+    fn put(&mut self, place: [InputEvent; 2]) -> Result<(), NotDone> {
+        // The computer passes over a place that is where this pointer last was, though the person there may have
+        // moved theirs since. So it is put a hair beside it first, which is within the same pixel.
+        let beside = place.map(|event| {
+            let value = event.value() ^ 1;
+            InputEvent::new(event.event_type().0, event.code(), value)
+        });
+        self.pointer.emit(&beside).map_err(gone)?;
+        self.pointer.emit(&place).map_err(gone)
+    }
+
     /// Types `text`, or none of it where the keyboard can't type all of it: a command with a character left out
     /// is another command.
     async fn type_text(&mut self, text: &str) -> Result<(), NotDone> {
-        let layout = keys::layout();
-        let keys: Result<Vec<_>, _> = text
+        let layout = keys::layout(&mut self.lock).map_err(NotDone::This)?;
+        let typed: Result<Vec<_>, _> = text
             .chars()
             .map(|character| layout.get(&character).ok_or(character))
             .collect();
-        let keys = keys.map_err(|character| {
+        let typed = typed.map_err(|character| {
             NotDone::This(format!(
                 "this computer's keyboard layout has no key for {character:?}, so none of the text was typed"
             ))
         })?;
-        // Keys that change others are let go meanwhile, so that the text comes out as it is. Where it is cut
-        // short they stay so, which is what the viewer's being stopped would do to them next.
+        // Keys that change others are let go meanwhile, so that the text comes out as it is, and so are those it
+        // needs, which couldn't be pressed. Where it is cut short they stay so, which is what the viewer's being
+        // stopped would do to them next.
+        let needed: BTreeSet<_> = typed.iter().map(|typing| typing.key).collect();
         let held = self.held.iter().copied();
-        let held: Vec<_> = held.filter(|key| keys::changes_others(*key)).collect();
-        self.all(&held, false)?;
-        for typing in keys {
+        let (change, rest): (Vec<_>, Vec<_>) = held.partition(|key| keys::changes_others(*key));
+        let in_the_way: Vec<_> = rest
+            .into_iter()
+            .filter(|key| needed.contains(key))
+            .collect();
+        self.all(&change, false)?;
+        self.all(&in_the_way, false)?;
+        for typing in typed {
             // Pressed and let go with nothing awaited between, so that none is left down where the text is cut
             // short.
             self.tap(&typing.held, typing.key).map_err(gone)?;
             tokio::time::sleep(BETWEEN).await;
         }
-        self.all(&held, true)
+        // The others would type themselves again.
+        self.all(&change, true)
     }
 
     /// Presses or lets go of each of `keys`.
@@ -238,9 +262,9 @@ pub struct Aim {
     whole: (u64, u64),
 }
 
-/// How to aim at each display that can be. One that is alone is everything there is. Several can be where each
-/// shows a part of one picture, as with X, which says where each is. Where each has a picture of its own, only
-/// the desktop knows how they lie, and a click might land on another.
+/// How to aim at each display that can be. Those that each show a part of one picture, as with X, say where they
+/// are in it, even one that is left alone. Where each has a picture of its own, only the desktop knows how they
+/// lie, and a click might land on another. One that says nothing is everything there is, if it is alone.
 pub fn aims(found: &[Found]) -> HashMap<String, Aim> {
     let shown: Vec<_> = found
         .iter()
@@ -252,7 +276,7 @@ pub fn aims(found: &[Found]) -> HashMap<String, Aim> {
             ))
         })
         .collect();
-    if let [(name, size, _)] = shown.as_slice() {
+    if let [(name, size, None)] = shown.as_slice() {
         let aim = Aim {
             size: *size,
             at: (0, 0),
@@ -350,6 +374,9 @@ mod tests {
         assert_eq!(pixel(aims["left"], 100, 100), (100, 100));
         assert_eq!(pixel(aims["right"], 100, 100), (2020, 100));
         assert!(aims["left"].at(1920, 0).is_err());
+        // The other is unplugged, and the picture is as wide as it was.
+        let alone = super::aims(&[found("right", size, place((1920, 0)))]);
+        assert_eq!(alone["right"], aims["right"]);
     }
 
     #[test]
