@@ -205,10 +205,6 @@ impl Session for Line {
         self.inner.close();
     }
 
-    fn unacked(&self) -> u64 {
-        self.inner.unacked()
-    }
-
     fn started(&self) -> impl Future<Output = Result<(), NotStarted>> + Send + 'static {
         self.inner.started()
     }
@@ -385,7 +381,7 @@ pub async fn session(viewer: &Viewer<Line>, computer: &Arc<Computer>) -> Shared 
     let side = async |inner: Memory, side| {
         let up = is_up.clone();
         let line = Line { inner, up };
-        let settings = contracts::check::Session::default();
+        let settings = remote::contract().session(&contracts::check::Session::default());
         Contracted::start_with(line, remote::contract(), side, &settings).await
     };
     let zero = side(zero, Side::Zero).await.expect("a side");

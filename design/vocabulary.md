@@ -3,7 +3,7 @@
 
 *Session* and *community* are as in
 [Portal's vocabulary](https://github.com/goldenwitch/portal/blob/main/spec/vocabulary.md). *Contract*, *side*, *kind*,
-*conversation*, *cancel*, *precedence*, and the key words MUST, SHOULD and MAY are as in
+*conversation*, *cancel*, and the key words MUST, SHOULD and MAY are as in
 [Portal Contracts'](https://github.com/goldenwitch/portal-contracts/blob/main/spec/vocabulary.md).
 
 - **Application**: the program that uses Portal Remote, with a part on each of the two computers.

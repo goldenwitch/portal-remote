@@ -304,6 +304,7 @@ async fn over_memory(screen: Arc<Screen>) -> Both<impl Session> {
 async fn over_portals(screen: Arc<Screen>) -> Both<Portal> {
     let mut settings = settings(2);
     settings.extensions = contracts_portal::extensions(&remote::contract());
+    settings.session = contracts_portal::session(&remote::contract(), settings.session);
     let community = Community::in_memory(settings).expect("a community");
     let (one, other) = (community.portal(), community.portal());
     let (one, other) = (one.expect("a portal"), other.expect("a portal"));

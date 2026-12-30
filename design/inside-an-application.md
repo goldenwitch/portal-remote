@@ -20,8 +20,6 @@ The application's contract
 
 ```text
 include remote desk viewer
-precede remote.control write_image
-precede remote.input write_image
 ```
 
 ```rust
@@ -30,10 +28,10 @@ contracts_build::Build::new("rescue.contract")
     .compile()
 ```
 
-The application SHOULD rank these two above each of its kinds that sends a lot at once, as `write_image` does. While such a transfer
-waits for the other computer to take it, it can otherwise fill the session's window, and keys and clicks wait behind it. Each of the two
-takes one `stream_window_bytes` of the community's `session_window_bytes`, and an application's side
-doesn't start in a community without that room.
+Keys and clicks don't wait behind what the application sends, however much that is, since a side starts only in a community whose
+session [has room for it all](https://github.com/goldenwitch/portal-contracts/blob/main/spec/conversations.md#room). Portal Remote
+needs 17 MiB of the community's `session_window_bytes`, most of it for 16 pictures, and 20 streams. An application gives its
+community what its whole contract needs with `contracts_portal::session`.
 
 The whole contract is in the community's manifest, so a new version of Portal Remote that changes `remote.contract` means minting the
 community again. An application with no conversations of its own uses `remote.contract` as its contract.
