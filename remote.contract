@@ -60,6 +60,3 @@ sending = viewer:Key(code u64, down bool) sending
 limit input 1
 pace input viewer 64
 cancel input viewer 256
-
-precede control picture
-precede input picture

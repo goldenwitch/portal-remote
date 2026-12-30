@@ -13,6 +13,7 @@ use crate::support::{Computer, image, is, key, ready, until};
 async fn a_display_is_seen_and_a_key_pressed_over_a_portal() {
     let mut settings = settings(2);
     settings.extensions = contracts_portal::extensions(&remote::contract());
+    settings.session = contracts_portal::session(&remote::contract(), settings.session);
     let community = Community::in_memory(settings).expect("a community");
     let (one, other) = (community.portal(), community.portal());
     let (one, other) = (one.expect("a portal"), other.expect("a portal"));
