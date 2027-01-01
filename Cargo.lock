@@ -294,7 +294,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 [[package]]
 name = "contracts"
 version = "0.1.0"
-source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#b6ffce7012089fa10bf075fcf1e3824c02a461e4"
+source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#16a3b867cba0b23d917af6da5c68c9a0ffebbe0c"
 dependencies = [
  "contracts-check",
 ]
@@ -302,7 +302,7 @@ dependencies = [
 [[package]]
 name = "contracts-behaviors"
 version = "0.1.0"
-source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#b6ffce7012089fa10bf075fcf1e3824c02a461e4"
+source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#16a3b867cba0b23d917af6da5c68c9a0ffebbe0c"
 dependencies = [
  "contracts",
  "contracts-portal",
@@ -312,7 +312,7 @@ dependencies = [
 [[package]]
 name = "contracts-build"
 version = "0.1.0"
-source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#b6ffce7012089fa10bf075fcf1e3824c02a461e4"
+source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#16a3b867cba0b23d917af6da5c68c9a0ffebbe0c"
 dependencies = [
  "contracts-check",
 ]
@@ -320,12 +320,12 @@ dependencies = [
 [[package]]
 name = "contracts-check"
 version = "0.1.0"
-source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#b6ffce7012089fa10bf075fcf1e3824c02a461e4"
+source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#16a3b867cba0b23d917af6da5c68c9a0ffebbe0c"
 
 [[package]]
 name = "contracts-portal"
 version = "0.1.0"
-source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#b6ffce7012089fa10bf075fcf1e3824c02a461e4"
+source = "git+https://github.com/goldenwitch/portal-contracts?branch=main#16a3b867cba0b23d917af6da5c68c9a0ffebbe0c"
 dependencies = [
  "contracts",
  "portal",
@@ -941,7 +941,7 @@ dependencies = [
 [[package]]
 name = "portal"
 version = "0.1.0"
-source = "git+https://github.com/goldenwitch/portal?branch=main#24442d0a4789a214ecefeb6d5e3e8cd01cd9a4f1"
+source = "git+https://github.com/goldenwitch/portal?branch=main#63277a13fe88d4fd0e505c8ec3c4b87f3f067ca0"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -959,7 +959,7 @@ dependencies = [
 [[package]]
 name = "portal-core"
 version = "0.1.0"
-source = "git+https://github.com/goldenwitch/portal?branch=main#24442d0a4789a214ecefeb6d5e3e8cd01cd9a4f1"
+source = "git+https://github.com/goldenwitch/portal?branch=main#63277a13fe88d4fd0e505c8ec3c4b87f3f067ca0"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
@@ -973,7 +973,7 @@ dependencies = [
 [[package]]
 name = "portal-dropspot"
 version = "0.1.0"
-source = "git+https://github.com/goldenwitch/portal?branch=main#24442d0a4789a214ecefeb6d5e3e8cd01cd9a4f1"
+source = "git+https://github.com/goldenwitch/portal?branch=main#63277a13fe88d4fd0e505c8ec3c4b87f3f067ca0"
 dependencies = [
  "bytes",
  "clap",
